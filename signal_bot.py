@@ -197,8 +197,49 @@ def status_text(price, src, d_pos, h_pos):
             f"Të dyja tregtojnë rrallë; heshtja është normale.")
 
 
+# ------------------------------------------------------------------ mesazhi çdo orë
+def digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname="Europe/Belgrade"):
+    price = h_cs[-1]["c"]
+    hc, dc = [x["c"] for x in h_cl], [x["c"] for x in d_cl]
+    r, e50, e200 = rsi(hc)[-1], ema(hc, 50)[-1], ema(hc, 200)[-1]
+    s50, s200 = sma(dc, 50)[-1], sma(dc, 200)[-1]
+    ch1 = price / hc[-1] - 1
+    ch24 = price / hc[-24] - 1 if len(hc) >= 24 else 0.0
+    if dc[-1] > s200 and dc[-1] > s50:
+        trend_d = "lart"
+    elif dc[-1] < s200 and dc[-1] < s50:
+        trend_d = "poshtë"
+    else:
+        trend_d = "i përzier"
+    try:
+        from zoneinfo import ZoneInfo
+        local = now.astimezone(ZoneInfo(tzname))
+    except Exception:
+        local = now
+    last_h = len(h_cl) - 1
+    hits = [e for e in h_ev if e["i"] == last_h]
+    if now.hour == 0:
+        hits += [e for e in d_ev if e["i"] == len(d_cl) - 1]
+    if hits:
+        label = "🟢 BUY (shih mesazhin më sipër)" if hits[0]["side"] == "BUY" else "🔴 SELL (shih mesazhin më sipër)"
+    else:
+        label = "⚪ NUK KA SINJAL"
+    pos = []
+    if d_pos:
+        pos.append("ditor LONG")
+    if h_pos:
+        pos.append(f"1h LONG (stop {money(h_pos['stop'])}, target {money(h_pos['tgt'])})")
+    return (f"🕐 <b>BTCUSDT {local:%H:%M}</b>\n"
+            f"Çmimi: <code>{money(price)}</code> (1h {ch1:+.1%}, 24h {ch24:+.1%})\n"
+            f"RSI 1h: {r:.0f} | trendi 1h: {'lart' if e50 > e200 else 'poshtë'}\n"
+            f"Trendi ditor: {trend_d} ({price / s200 - 1:+.0%} nga SMA200)\n"
+            f"<b>Sinjali i orës: {label}</b>\n"
+            f"Pozicionet: {', '.join(pos) if pos else 'asnjë (jashtë tregut)'}\n"
+            f"<i>Pa sinjal = mos bëj asgjë. Jo këshillë tregtimi.</i>")
+
+
 # ------------------------------------------------------------------ logjika kryesore
-def collect_messages(now, h_cs, d_cs, src, test=False):
+def collect_messages(now, h_cs, d_cs, src, test=False, digest=False, tzname="Europe/Belgrade"):
     h_cl = [x for x in h_cs if x["closed"]]
     d_cl = [x for x in d_cs if x["closed"]]
     h_ev, h_pos = hourly_events(h_cl)
@@ -221,8 +262,11 @@ def collect_messages(now, h_cs, d_cs, src, test=False):
         else:
             notes.append("qiriu ditor i fundit nuk është ai i djeshmi; anashkalohet")
     # rrahja e javës: e hënë 08 UTC
-    if now.weekday() == 0 and now.hour == 8:
+    if now.weekday() == 0 and now.hour == 8 and not digest:
         msgs.append(status_text(price, src, d_pos, h_pos))
+    # mesazhi i orës (nëse është aktivizuar); jo kur të dhënat janë të vjetra
+    if digest and now_s - last_end <= 55 * 60:
+        msgs.append(digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname))
     return msgs, notes
 
 
@@ -233,7 +277,10 @@ def main():
         sys.exit("Mungon TELEGRAM_BOT_TOKEN ose TELEGRAM_CHAT_ID (shtoji si Secrets në GitHub).")
     h_cs, src = get_candles("1h")
     d_cs, _ = get_candles("1d")
-    msgs, notes = collect_messages(datetime.now(timezone.utc), h_cs, d_cs, src, os.environ.get("TEST") == "1")
+    digest = os.environ.get("HOURLY", "1") != "0"   # çdo orë një mesazh; vendos HOURLY=0 për ta fikur
+    msgs, notes = collect_messages(datetime.now(timezone.utc), h_cs, d_cs, src,
+                                   os.environ.get("TEST") == "1", digest,
+                                   os.environ.get("TZ_NAME", "Europe/Belgrade"))
     for n in notes:
         print("Shënim:", n)
     for m in msgs:
