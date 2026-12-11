@@ -2,7 +2,7 @@ name: BTC signals
 
 on:
   schedule:
-    - cron: "7 * * * *"   # çdo orë në minutën 7 (UTC)
+    - cron: "2 * * * *"   # çdo orë në minutën 2 (UTC)
   workflow_dispatch:       # butoni "Run workflow" për test
 
 jobs:
