@@ -1,0 +1,22 @@
+name: BTC signals
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # çdo orë në minutën 7 (UTC)
+  workflow_dispatch:       # butoni "Run workflow" për test
+
+jobs:
+  signals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run signal bot
+        run: python signal_bot.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
