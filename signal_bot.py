@@ -1,0 +1,245 @@
+"""Bot sinjalesh BTCUSDT -> Telegram.  VETEM SINJALE: nuk tregton, nuk ka çelës exchange.
+
+Dy strategji (të njëjtat që i testuam në backtest):
+  1) Trend ditor: BUY kur mbyllja > SMA50 dhe > SMA200; SELL kur mbyllja < SMA50.
+  2) EMA pullback 1 orë: BUY kur EMA50 > EMA200 dhe RSI(14) < 30; dalja me stop 2 ATR,
+     target 2 ATR ose pas 48 orësh.
+
+Pa paketa shtesë (vetëm Python standard). Gjendja rikrijohet nga historiku i çmimeve në çdo
+ekzekutim, pra nuk ruan asgjë. Ekzekutohet çdo orë nga GitHub Actions (shih signals.yml).
+
+Variabla mjedisi: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TEST=1 (dërgon vetëm një mesazh statusi).
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+HOLD, TP, SL, RSI_TH = 48, 2.0, 2.0, 30
+HOUR, DAY = 3600, 86400
+
+
+# ------------------------------------------------------------------ indikatorët
+def ema(a, n):
+    k, out, p = 2 / (n + 1), [], None
+    for x in a:
+        p = x if p is None else x * k + p * (1 - k)
+        out.append(p)
+    return out
+
+
+def wilder(a, n):
+    k, out, p = 1 / n, [], None
+    for x in a:
+        p = x if p is None else x * k + p * (1 - k)
+        out.append(p)
+    return out
+
+
+def sma(a, n):
+    out, s = [], 0.0
+    for i, x in enumerate(a):
+        s += x
+        if i >= n:
+            s -= a[i - n]
+        out.append(s / n if i >= n - 1 else None)
+    return out
+
+
+def rsi(c, n=14):
+    up, dn = [0.0], [0.0]
+    for i in range(1, len(c)):
+        d = c[i] - c[i - 1]
+        up.append(max(d, 0.0))
+        dn.append(max(-d, 0.0))
+    u, d = wilder(up, n), wilder(dn, n)
+    return [100.0 if d[i] == 0 else 100 - 100 / (1 + u[i] / d[i]) for i in range(len(c))]
+
+
+def atr(cs, n=14):
+    tr = []
+    for i, x in enumerate(cs):
+        if i == 0:
+            tr.append(x["h"] - x["l"])
+        else:
+            pc = cs[i - 1]["c"]
+            tr.append(max(x["h"] - x["l"], abs(x["h"] - pc), abs(x["l"] - pc)))
+    return wilder(tr, n)
+
+
+# ------------------------------------------------------------------ strategjitë
+def daily_events(cl):
+    """cl = vetëm qirinj ditorë të mbyllur. Kthen (ngjarjet, a_ka_pozicion)."""
+    c = [x["c"] for x in cl]
+    s50, s200 = sma(c, 50), sma(c, 200)
+    pos, ev = False, []
+    for i in range(len(cl)):
+        if s200[i] is None:
+            continue
+        if pos and c[i] < s50[i]:
+            ev.append(dict(i=i, side="SELL", price=c[i], reason="mbyllja ra nën SMA50"))
+            pos = False
+        elif not pos and c[i] > s200[i] and c[i] > s50[i]:
+            ev.append(dict(i=i, side="BUY", price=c[i], reason="mbyllja mbi SMA50 dhe SMA200"))
+            pos = True
+    return ev, pos
+
+
+def hourly_events(cl):
+    """cl = vetëm qirinj orarë të mbyllur. Kthen (ngjarjet, pozicioni aktual ose None)."""
+    c = [x["c"] for x in cl]
+    e50, e200, r, a = ema(c, 50), ema(c, 200), rsi(c), atr(cl)
+    pos, ev = None, []
+    for i in range(len(cl)):
+        if pos and i >= pos["entry_i"]:
+            x, px, why = cl[i], None, None
+            if x["l"] <= pos["stop"]:
+                px, why = pos["stop"], "stop-loss"
+            elif x["h"] >= pos["tgt"]:
+                px, why = pos["tgt"], "target"
+            elif i >= pos["deadline_i"]:
+                px, why = x["c"], f"kaluan {HOLD} orë"
+            if px is not None:
+                ev.append(dict(i=i, side="SELL", price=px, reason=why))
+                pos = None
+        if pos is None and i >= 200 and e50[i] > e200[i] and r[i] < RSI_TH:
+            e = cl[i + 1]["o"] if i + 1 < len(cl) else c[i]
+            stop = e - SL * a[i]
+            if stop > 0:
+                pos = dict(entry=e, stop=stop, tgt=e + TP * a[i], entry_i=i + 1, deadline_i=i + 1 + HOLD)
+                ev.append(dict(i=i, side="BUY", price=c[i], stop=stop, target=pos["tgt"],
+                               reason=f"trend lart (EMA50>EMA200) dhe RSI {r[i]:.0f} < {RSI_TH}"))
+    return ev, pos
+
+
+# ------------------------------------------------------------------ të dhënat
+def _get_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "btc-signal-bot"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def _binance(interval):
+    err = None
+    for host in ("https://data-api.binance.vision", "https://api.binance.com"):
+        try:
+            rows = _get_json(f"{host}/api/v3/klines?symbol=BTCUSDT&interval={interval}&limit=1000")
+            now = int(time.time() * 1000)
+            return [dict(t=r[0], o=float(r[1]), h=float(r[2]), l=float(r[3]), c=float(r[4]),
+                         closed=r[6] < now) for r in rows], "Binance"
+        except Exception as e:  # Binance bllokon disa vende (p.sh. IP-të amerikane)
+            err = e
+    raise RuntimeError(f"Binance: {type(err).__name__}")
+
+
+def _kraken(interval):
+    iv = {"1h": 60, "1d": 1440}[interval]
+    d = _get_json(f"https://api.kraken.com/0/public/OHLC?pair=XBTUSDT&interval={iv}")
+    if d.get("error"):
+        raise RuntimeError("Kraken: " + ",".join(d["error"]))
+    key = [k for k in d["result"] if k != "last"][0]
+    out = [dict(t=int(r[0]) * 1000, o=float(r[1]), h=float(r[2]), l=float(r[3]), c=float(r[4]), closed=True)
+           for r in d["result"][key]]
+    out[-1]["closed"] = False  # i fundit është ende i hapur
+    return out, "Kraken"
+
+
+def get_candles(interval):
+    try:
+        return _binance(interval)
+    except Exception as e:
+        print(f"Binance nuk u arrit ({e}); provoj Kraken.")
+        return _kraken(interval)
+
+
+# ------------------------------------------------------------------ Telegram
+def send(token, chat, text):
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = urllib.parse.urlencode({"chat_id": chat, "text": text, "parse_mode": "HTML",
+                                   "disable_web_page_preview": "true"}).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Telegram ktheu HTTP {e.code}") from None  # pa URL (përmban token-in)
+    except Exception as e:
+        raise RuntimeError(f"Telegram: {type(e).__name__}") from None
+
+
+NOTE = "<i>Sinjal informues, jo urdhër tregtie. Nuk garanton fitim.</i>"
+money = lambda x: f"{x:,.0f}"
+
+
+def fmt_daily(e):
+    if e["side"] == "BUY":
+        return (f"🟢 <b>BUY BTCUSDT</b> (trend ditor)\nÇmimi: <code>{money(e['price'])}</code>\n"
+                f"Arsyeja: {e['reason']}\nDalja: kur një qiri ditor mbyllet nën SMA50.\n{NOTE}")
+    return (f"🔴 <b>SELL BTCUSDT</b> (trend ditor)\nÇmimi: <code>{money(e['price'])}</code>\n"
+            f"Arsyeja: {e['reason']}\n{NOTE}")
+
+
+def fmt_hourly(e):
+    if e["side"] == "BUY":
+        return (f"🟢 <b>BUY BTCUSDT</b> (EMA pullback 1h)\nÇmimi: <code>{money(e['price'])}</code>\n"
+                f"Stop: <code>{money(e['stop'])}</code> | Target: <code>{money(e['target'])}</code>\n"
+                f"Arsyeja: {e['reason']}\nMax {HOLD} orë.\n{NOTE}")
+    return (f"🔴 <b>SELL BTCUSDT</b> (EMA pullback 1h)\nÇmimi: <code>{money(e['price'])}</code>\n"
+            f"Arsyeja: {e['reason']}\n{NOTE}")
+
+
+def status_text(price, src, d_pos, h_pos):
+    return (f"ℹ️ <b>Statusi i botit</b> ({src})\nBTCUSDT: <code>{money(price)}</code>\n"
+            f"Trend ditor: {'në LONG' if d_pos else 'jashtë tregut'}\n"
+            f"EMA 1h: {('në LONG, stop ' + money(h_pos['stop']) + ', target ' + money(h_pos['tgt'])) if h_pos else 'jashtë tregut'}\n"
+            f"Të dyja tregtojnë rrallë; heshtja është normale.")
+
+
+# ------------------------------------------------------------------ logjika kryesore
+def collect_messages(now, h_cs, d_cs, src, test=False):
+    h_cl = [x for x in h_cs if x["closed"]]
+    d_cl = [x for x in d_cs if x["closed"]]
+    h_ev, h_pos = hourly_events(h_cl)
+    d_ev, d_pos = daily_events(d_cl)
+    price = h_cs[-1]["c"]
+    if test:
+        return [status_text(price, src, d_pos, h_pos)], []
+    msgs, notes = [], []
+    now_s = int(now.timestamp())
+    # 1 orë: vetëm ngjarjet e qiririt që sapo u mbyll (jo më të vjetër se ~55 min)
+    last_end = h_cl[-1]["t"] // 1000 + HOUR
+    if now_s - last_end <= 55 * 60:
+        msgs += [fmt_hourly(e) for e in h_ev if e["i"] == len(h_cl) - 1]
+    else:
+        notes.append("qiriu orar i fundit është i vjetër; anashkalohet")
+    # ditor: vetëm në orën 00 UTC, kur sapo u mbyll qiriu i djeshëm
+    if now.hour == 0:
+        if d_cl[-1]["t"] // 1000 + DAY == now_s - now_s % DAY:
+            msgs += [fmt_daily(e) for e in d_ev if e["i"] == len(d_cl) - 1]
+        else:
+            notes.append("qiriu ditor i fundit nuk është ai i djeshmi; anashkalohet")
+    # rrahja e javës: e hënë 08 UTC
+    if now.weekday() == 0 and now.hour == 8:
+        msgs.append(status_text(price, src, d_pos, h_pos))
+    return msgs, notes
+
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        sys.exit("Mungon TELEGRAM_BOT_TOKEN ose TELEGRAM_CHAT_ID (shtoji si Secrets në GitHub).")
+    h_cs, src = get_candles("1h")
+    d_cs, _ = get_candles("1d")
+    msgs, notes = collect_messages(datetime.now(timezone.utc), h_cs, d_cs, src, os.environ.get("TEST") == "1")
+    for n in notes:
+        print("Shënim:", n)
+    for m in msgs:
+        send(token, chat, m)
+    print(f"U dërguan {len(msgs)} mesazhe. Burimi: {src}.")
+
+
+if __name__ == "__main__":
+    main()
