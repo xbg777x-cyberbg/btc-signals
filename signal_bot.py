@@ -10,6 +10,7 @@ ekzekutim, pra nuk ruan asgjë. Ekzekutohet çdo orë nga GitHub Actions (shih s
 
 Variabla mjedisi: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TEST=1 (dërgon vetëm një mesazh statusi).
 """
+import html
 import json
 import os
 import sys
@@ -171,23 +172,34 @@ def send(token, chat, text):
 
 NOTE = "<i>Sinjal informues, jo urdhër tregtie. Nuk garanton fitim.</i>"
 money = lambda x: f"{x:,.0f}"
+LATE_AFTER = 75 * 60      # mbi 75 min vonesë e shënojmë sinjalin si të vonuar
+MAX_AGE_H, MAX_AGE_D = 6 * HOUR, 2 * DAY   # sinjale më të vjetra se kaq nuk dërgohen
 
 
-def fmt_daily(e):
+def late(delay):
+    if delay <= LATE_AFTER:
+        return ""
+    return (f"\n⚠️ <b>Sinjal i vonuar</b> (qiriu u mbyll para {delay / 3600:.1f} orësh). "
+            f"Kontrollo çmimin aktual para se të veprosh.")
+
+
+def fmt_daily(e, delay=0):
+    why = html.escape(e["reason"])
     if e["side"] == "BUY":
         return (f"🟢 <b>BUY BTCUSDT</b> (trend ditor)\nÇmimi: <code>{money(e['price'])}</code>\n"
-                f"Arsyeja: {e['reason']}\nDalja: kur një qiri ditor mbyllet nën SMA50.\n{NOTE}")
+                f"Arsyeja: {why}\nDalja: kur një qiri ditor mbyllet nën SMA50.{late(delay)}\n{NOTE}")
     return (f"🔴 <b>SELL BTCUSDT</b> (trend ditor)\nÇmimi: <code>{money(e['price'])}</code>\n"
-            f"Arsyeja: {e['reason']}\n{NOTE}")
+            f"Arsyeja: {why}{late(delay)}\n{NOTE}")
 
 
-def fmt_hourly(e):
+def fmt_hourly(e, delay=0):
+    why = html.escape(e["reason"])
     if e["side"] == "BUY":
         return (f"🟢 <b>BUY BTCUSDT</b> (EMA pullback 1h)\nÇmimi: <code>{money(e['price'])}</code>\n"
                 f"Stop: <code>{money(e['stop'])}</code> | Target: <code>{money(e['target'])}</code>\n"
-                f"Arsyeja: {e['reason']}\nMax {HOLD} orë.\n{NOTE}")
+                f"Arsyeja: {why}\nMax {HOLD} orë.{late(delay)}\n{NOTE}")
     return (f"🔴 <b>SELL BTCUSDT</b> (EMA pullback 1h)\nÇmimi: <code>{money(e['price'])}</code>\n"
-            f"Arsyeja: {e['reason']}\n{NOTE}")
+            f"Arsyeja: {why}{late(delay)}\n{NOTE}")
 
 
 def status_text(price, src, d_pos, h_pos):
@@ -205,12 +217,16 @@ def digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname="Europe/
     s50, s200 = sma(dc, 50)[-1], sma(dc, 200)[-1]
     ch1 = price / hc[-1] - 1
     ch24 = price / hc[-24] - 1 if len(hc) >= 24 else 0.0
-    if dc[-1] > s200 and dc[-1] > s50:
-        trend_d = "lart"
-    elif dc[-1] < s200 and dc[-1] < s50:
-        trend_d = "poshtë"
+    if s50 is None or s200 is None:
+        trend_d, dist = "pa të dhëna të mjaftueshme", ""
     else:
-        trend_d = "i përzier"
+        if dc[-1] > s200 and dc[-1] > s50:
+            trend_d = "lart"
+        elif dc[-1] < s200 and dc[-1] < s50:
+            trend_d = "poshtë"
+        else:
+            trend_d = "i përzier"
+        dist = f" ({price / s200 - 1:+.0%} nga SMA200)"
     try:
         from zoneinfo import ZoneInfo
         local = now.astimezone(ZoneInfo(tzname))
@@ -232,14 +248,18 @@ def digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname="Europe/
     return (f"🕐 <b>BTCUSDT {local:%H:%M}</b>\n"
             f"Çmimi: <code>{money(price)}</code> (1h {ch1:+.1%}, 24h {ch24:+.1%})\n"
             f"RSI 1h: {r:.0f} | trendi 1h: {'lart' if e50 > e200 else 'poshtë'}\n"
-            f"Trendi ditor: {trend_d} ({price / s200 - 1:+.0%} nga SMA200)\n"
+            f"Trendi ditor: {trend_d}{dist}\n"
             f"<b>Sinjali i orës: {label}</b>\n"
             f"Pozicionet: {', '.join(pos) if pos else 'asnjë (jashtë tregut)'}\n"
             f"<i>Pa sinjal = mos bëj asgjë. Jo këshillë tregtimi.</i>")
 
 
 # ------------------------------------------------------------------ logjika kryesore
-def collect_messages(now, h_cs, d_cs, src, test=False, digest=False, tzname="Europe/Belgrade"):
+def collect_messages(now, h_cs, d_cs, src, test=False, digest=False, tzname="Europe/Belgrade", state=None):
+    """Kthen (mesazhet, shënimet). `state` ndryshohet: ruan kohën e qirit të fundit të përpunuar,
+    që sinjalet e humbura nga ekzekutimet e vonuara të dërgohen një herë (pa humbje, pa dublikata).
+    Thirrësi e ruan `state` në disk vetëm pasi mesazhet u dërguan me sukses."""
+    state = {} if state is None else state
     h_cl = [x for x in h_cs if x["closed"]]
     d_cl = [x for x in d_cs if x["closed"]]
     h_ev, h_pos = hourly_events(h_cl)
@@ -249,25 +269,45 @@ def collect_messages(now, h_cs, d_cs, src, test=False, digest=False, tzname="Eur
         return [status_text(price, src, d_pos, h_pos)], []
     msgs, notes = [], []
     now_s = int(now.timestamp())
-    # 1 orë: vetëm ngjarjet e qiririt që sapo u mbyll (jo më të vjetër se ~55 min)
-    last_end = h_cl[-1]["t"] // 1000 + HOUR
-    if now_s - last_end <= 55 * 60:
-        msgs += [fmt_hourly(e) for e in h_ev if e["i"] == len(h_cl) - 1]
+    h_last, d_last = h_cl[-1]["t"], d_cl[-1]["t"]
+    if now_s - (h_last // 1000 + HOUR) > MAX_AGE_H:
+        return [], ["të dhënat e fundit janë shumë të vjetra; asgjë nuk u dërgua dhe gjendja nuk ndryshoi"]
+
+    if "h_t" not in state or "d_t" not in state:
+        notes.append("hera e parë: gjendja u nis nga qirinjtë aktualë (sinjalet e vjetra nuk dërgohen)")
     else:
-        notes.append("qiriu orar i fundit është i vjetër; anashkalohet")
-    # ditor: vetëm në orën 00 UTC, kur sapo u mbyll qiriu i djeshëm
-    if now.hour == 0:
-        if d_cl[-1]["t"] // 1000 + DAY == now_s - now_s % DAY:
-            msgs += [fmt_daily(e) for e in d_ev if e["i"] == len(d_cl) - 1]
-        else:
-            notes.append("qiriu ditor i fundit nuk është ai i djeshmi; anashkalohet")
-    # rrahja e javës: e hënë 08 UTC
-    if now.weekday() == 0 and now.hour == 8 and not digest:
-        msgs.append(status_text(price, src, d_pos, h_pos))
-    # mesazhi i orës (nëse është aktivizuar); jo kur të dhënat janë të vjetra
-    if digest and now_s - last_end <= 55 * 60:
+        for e in h_ev:
+            t = h_cl[e["i"]]["t"]
+            if t > state["h_t"]:
+                age = now_s - (t // 1000 + HOUR)
+                if age <= MAX_AGE_H:
+                    msgs.append(fmt_hourly(e, age))
+                else:
+                    notes.append("një sinjal orar shumë i vjetër u anashkalua")
+        for e in d_ev:
+            t = d_cl[e["i"]]["t"]
+            if t > state["d_t"]:
+                age = now_s - (t // 1000 + DAY)
+                if age <= MAX_AGE_D:
+                    msgs.append(fmt_daily(e, age))
+                else:
+                    notes.append("një sinjal ditor shumë i vjetër u anashkalua")
+    state["h_t"], state["d_t"] = h_last, d_last
+
+    if digest:
         msgs.append(digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname))
+    elif now.weekday() == 0 and now.hour == 8:
+        msgs.append(status_text(price, src, d_pos, h_pos))
     return msgs, notes
+
+
+def load_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except Exception:
+        return {}
 
 
 def main():
@@ -275,16 +315,21 @@ def main():
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
         sys.exit("Mungon TELEGRAM_BOT_TOKEN ose TELEGRAM_CHAT_ID (shtoji si Secrets në GitHub).")
+    test = os.environ.get("TEST") == "1"
+    state_path = os.environ.get("STATE_FILE", "state.json")
+    state = load_state(state_path)
     h_cs, src = get_candles("1h")
     d_cs, _ = get_candles("1d")
-    digest = os.environ.get("HOURLY", "1") != "0"   # çdo orë një mesazh; vendos HOURLY=0 për ta fikur
-    msgs, notes = collect_messages(datetime.now(timezone.utc), h_cs, d_cs, src,
-                                   os.environ.get("TEST") == "1", digest,
-                                   os.environ.get("TZ_NAME", "Europe/Belgrade"))
+    digest = os.environ.get("HOURLY", "1") != "0"   # çdo orë një mesazh; HOURLY=0 e fik
+    msgs, notes = collect_messages(datetime.now(timezone.utc), h_cs, d_cs, src, test, digest,
+                                   os.environ.get("TZ_NAME", "Europe/Belgrade"), state)
     for n in notes:
         print("Shënim:", n)
     for m in msgs:
-        send(token, chat, m)
+        send(token, chat, m)          # nëse dështon, ndalon këtu dhe gjendja NUK ruhet
+    if not test:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
     print(f"U dërguan {len(msgs)} mesazhe. Burimi: {src}.")
 
 
