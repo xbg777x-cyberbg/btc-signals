@@ -240,6 +240,8 @@ def digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname="Europe/
         label = "🟢 BUY (shih mesazhin më sipër)" if hits[0]["side"] == "BUY" else "🔴 SELL (shih mesazhin më sipër)"
     else:
         label = "⚪ NUK KA SINJAL"
+    dirn = "🟢 BUY" if price >= e50 else "🔴 SELL"
+    why = "çmimi mbi EMA50 1h" if price >= e50 else "çmimi nën EMA50 1h"
     pos = []
     if d_pos:
         pos.append("ditor LONG")
@@ -249,9 +251,10 @@ def digest_text(now, h_cs, h_cl, d_cl, h_ev, d_ev, d_pos, h_pos, tzname="Europe/
             f"Çmimi: <code>{money(price)}</code> (1h {ch1:+.1%}, 24h {ch24:+.1%})\n"
             f"RSI 1h: {r:.0f} | trendi 1h: {'lart' if e50 > e200 else 'poshtë'}\n"
             f"Trendi ditor: {trend_d}{dist}\n"
-            f"<b>Sinjali i orës: {label}</b>\n"
+            f"<b>Drejtimi i orës: {dirn}</b> ({why})\n"
+            f"Sinjali i strategjisë: {label}\n"
             f"Pozicionet: {', '.join(pos) if pos else 'asnjë (jashtë tregut)'}\n"
-            f"<i>Pa sinjal = mos bëj asgjë. Jo këshillë tregtimi.</i>")
+            f"<i>Drejtimi i orës është vetëm tregues i thjeshtë, jo strategji e provuar. Jo këshillë tregtimi.</i>")
 
 
 # ------------------------------------------------------------------ logjika kryesore
