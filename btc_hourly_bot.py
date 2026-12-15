@@ -38,7 +38,7 @@ EDGE_MIN = float(os.environ.get("EDGE_MIN", "0.07"))     # modeli - cmimi i treg
 ASK_MIN, ASK_MAX = 0.15, 0.90                             # mos blej shume te lire / shume te shtrenjte
 MIN_LEFT, MAX_LEFT = 3.0, 50.0                            # minuta te mbetura per sinjal
 SIGMA_FLOOR = 0.00004       # vlere minimale e paqendrueshmerise per minute (relative)
-SIGNAL_MIN = float(os.environ.get("SIGNAL_MIN", "15"))    # minuta e ores kur dergohet mesazhi
+SIGNAL_MIN = float(os.environ.get("SIGNAL_MIN", "5"))    # minuta e ores kur dergohet mesazhi
 STAKE = float(os.environ.get("STAKE", "5"))               # $ virtuale per ore (simulim)
 START_BAL = float(os.environ.get("START_BAL", "100"))     # bilanci fillestar virtual
 ALERTS = os.environ.get("ALERTS", "0") == "1"             # sinjale shtese brenda ores (default: fikur)
@@ -548,7 +548,8 @@ def run():
                         save_paper(st)
                 except Exception as e:
                     print(f"[settle] {type(e).__name__}: {e}")
-            if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10:
+            wait_meta = market.K_src != "meta" and now - ws < (SIGNAL_MIN + 5) * 60   # prit deri 5 min per K nga Polymarket
+            if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10 and not wait_meta:
                 pk = pick_side(p, ua, da)
                 if pk:
                     has_view = strength(pk[0], pk[2]) != "pa avantazh"
