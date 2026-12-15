@@ -25,7 +25,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_MINUTES: "335"
-          SIGNAL_MIN: "15"
+          SIGNAL_MIN: "5"
           STAKE: "5"
           START_BAL: "100"
           TZ_NAME: "Europe/Belgrade"
