@@ -38,6 +38,12 @@ EDGE_MIN = float(os.environ.get("EDGE_MIN", "0.07"))     # modeli - cmimi i treg
 ASK_MIN, ASK_MAX = 0.15, 0.90                             # mos blej shume te lire / shume te shtrenjte
 MIN_LEFT, MAX_LEFT = 3.0, 50.0                            # minuta te mbetura per sinjal
 SIGMA_FLOOR = 0.00004       # vlere minimale e paqendrueshmerise per minute (relative)
+SIGNAL_MIN = float(os.environ.get("SIGNAL_MIN", "15"))    # minuta e ores kur dergohet mesazhi
+STAKE = float(os.environ.get("STAKE", "5"))               # $ virtuale per ore (simulim)
+START_BAL = float(os.environ.get("START_BAL", "100"))     # bilanci fillestar virtual
+ALERTS = os.environ.get("ALERTS", "0") == "1"             # sinjale shtese brenda ores (default: fikur)
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Belgrade")
+PAPER_FILE = os.environ.get("PAPER_FILE") or os.path.join(HERE, "paper.json")
 LOG_FILE = os.environ.get("LOG_FILE") or os.path.join(HERE, "hourly_log.csv")
 LOG_COLS = ["utc", "slug", "K", "K_src", "S", "m_left", "sigma_min", "p_up",
             "up_bid", "up_ask", "dn_bid", "dn_ask", "signal"]
@@ -303,6 +309,118 @@ def probe():
     print("Binance spot:", spot(), " hapja e ores (Binance):", hour_open_binance(window_start(now)))
 
 
+# ------------------------------------------------------------------ simulim (pa para)
+def load_paper(path=None):
+    path = path or PAPER_FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        for k, v in (("balance", START_BAL), ("pending", None), ("last_sent", ""),
+                     ("trades", []), ("unreported", [])):
+            st.setdefault(k, v)
+        return st
+    except Exception:
+        return {"balance": START_BAL, "pending": None, "last_sent": "", "trades": [], "unreported": []}
+
+
+def save_paper(st, path=None):
+    path = path or PAPER_FILE
+    st["trades"] = st["trades"][-500:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, path)
+
+
+def pick_side(p_up, up_ask, dn_ask):
+    """Zgjedh anen me avantazhin me te madh (modeli - cmimi). Kthen (edge, side, p, ask) ose None."""
+    p_up = min(max(p_up, 0.05), 0.95)
+    opts = []
+    for side, p, ask in (("UP", p_up, up_ask), ("DOWN", 1.0 - p_up, dn_ask)):
+        if ask is not None and 0.03 <= ask <= 0.97:
+            opts.append((p - ask, side, p, ask))
+    return max(opts) if opts else None
+
+
+def strength(edge):
+    if edge >= EDGE_MIN:
+        return "FORTË"
+    if edge >= 0.02:
+        return "e dobët"
+    return "pa avantazh"
+
+
+def place_paper(st, slug, end, side, ask, edge, K, K_src):
+    stake = min(STAKE, st["balance"])
+    if stake < 0.5:
+        return False
+    st["pending"] = dict(slug=slug, end=end, side=side, ask=ask, stake=stake, edge=edge,
+                         strong=edge >= EDGE_MIN, K=K, K_src=K_src)
+    return True
+
+
+def settle_paper(st, final_price):
+    pd = st["pending"]
+    up = final_price >= pd["K"]
+    won = (pd["side"] == "UP") == up
+    pnl = pd["stake"] * (1.0 / pd["ask"] - 1.0) if won else -pd["stake"]
+    st["balance"] += pnl
+    tr = dict(pd, final=final_price, won=won, pnl=pnl)
+    st["trades"].append(tr)
+    st["unreported"].append(tr)
+    st["pending"] = None
+    return tr
+
+
+def final_price(end, ticks):
+    """Mesatarja e cmimeve 60s te fundit te ores (TWAP i perafert); pa to, qiriu 1m i fundit i Binance."""
+    rec = [p for (t, p) in ticks if end - 60 <= t <= end + 1]
+    if len(rec) >= 3:
+        return sum(rec) / len(rec)
+    k = binance(f"/api/v3/klines?symbol=BTCUSDT&interval=1m&startTime={int((end - 60) * 1000)}&limit=1")
+    return float(k[0][4]) if k else None
+
+
+def stats_line(st):
+    tr = st["trades"]
+    if not tr:
+        return "Simulimi sapo filloi."
+    w = sum(t["won"] for t in tr)
+    strong = [t for t in tr if t.get("strong")]
+    sw = sum(t["won"] for t in strong)
+    pnl = st["balance"] - START_BAL
+    s = f"Simulimi: bilanci <b>${st['balance']:.2f}</b> ({pnl:+.2f}) | {w}/{len(tr)} fitore"
+    if strong:
+        s += f" | sinjale FORTË: {sw}/{len(strong)}"
+    return s
+
+
+def hourly_text(now, S, K, K_src, m_left, pk, st, placed):
+    from datetime import timedelta
+    try:
+        from zoneinfo import ZoneInfo
+        local = datetime.fromtimestamp(now, ZoneInfo(TZ_NAME))
+    except Exception:
+        local = datetime.fromtimestamp(now, timezone(timedelta(hours=1)))
+    edge, side, p, ask = pk
+    icon = "🟢" if side == "UP" else "🔴"
+    lines = [f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}",
+             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge)})",
+             f"Modeli: {p * 100:.0f}% | tregu: {ask * 100:.0f}¢ | avantazh: {edge * 100:+.0f}¢",
+             f"Çmimi: <code>{S:,.0f}</code> | niveli (K): <code>{K:,.2f}</code> "
+             f"({'Polymarket' if K_src == 'meta' else 'përafrim Binance'}) | mbeten {m_left:.0f} min"]
+    if edge < 0.02:
+        lines.append("⚠️ Tregu është thuajse i saktë; ky është vetëm drejtimi me pak më shumë gjasa.")
+    if placed:
+        lines.append(f"Simulim: hyra ${st['pending']['stake']:.2f} në {side} @{ask:.2f}")
+    for t in st["unreported"][-3:]:
+        lines.append(f"Ora e kaluar: {t['side']} @{t['ask']:.2f} → {'✅ FITOI' if t['won'] else '❌ HUMBI'} "
+                     f"{t['pnl']:+.2f}$")
+    lines.append(stats_line(st))
+    lines.append("<i>Vetëm simulim, jo këshillë tregtimi. Çmimi vjen nga Binance, jo Chainlink.</i>")
+    return "\n".join(lines)
+
+
 def selfcheck(client):
     """Kontroll i shpejte ne fillim; rezultati shkon ne Telegram."""
     out = []
@@ -332,7 +450,9 @@ def run():
     client = PolyHttp(timeout=4)
     started = time.time()
     run_for = float(os.environ.get("RUN_MINUTES", "0")) * 60
-    telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale, pa para).\n" + selfcheck(client))
+    st = load_paper()
+    telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale + simulim, pa para).\n" + selfcheck(client)
+             + f"\nMesazhi vjen çdo orë ne minuten {SIGNAL_MIN:.0f}. " + stats_line(st))
     market, ticks = None, deque()
     alerted, last_min, sigma_cache = set(), -1, None
     own_open = {}                      # {window_start: cmimi i pare i ores}
@@ -386,7 +506,27 @@ def run():
                 known = sum(recent) / len(recent) if recent else None
             p = prob_up(S, market.K, sigma_cache * S, m_left, known)
             ub, ua, db, da = market.books()
-            side, edge, ask = decide(p, ua, da, m_left)
+            pd = st["pending"]
+            if pd and now >= pd["end"] + 3:                 # mbyll tregtimin e simuluar te ores se kaluar
+                try:
+                    fp = final_price(pd["end"], ticks)
+                    if fp is not None:
+                        settle_paper(st, fp)
+                        save_paper(st)
+                except Exception as e:
+                    print(f"[settle] {type(e).__name__}: {e}")
+            if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10:
+                pk = pick_side(p, ua, da)
+                if pk:
+                    placed = st["pending"] is None and place_paper(
+                        st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src)
+                    if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed)):
+                        st["last_sent"] = market.slug
+                        st["unreported"] = []
+                        save_paper(st)
+                    elif placed:
+                        st["pending"] = None                # mesazhi deshtoi - provo perseri
+            side, edge, ask = decide(p, ua, da, m_left) if ALERTS else (None, 0.0, None)
             sig_txt = ""
             if side and side not in alerted:
                 alerted.add(side)
