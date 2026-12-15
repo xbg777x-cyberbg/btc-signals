@@ -43,6 +43,8 @@ STAKE = float(os.environ.get("STAKE", "5"))               # $ virtuale per ore (
 START_BAL = float(os.environ.get("START_BAL", "100"))     # bilanci fillestar virtual
 ALERTS = os.environ.get("ALERTS", "0") == "1"             # sinjale shtese brenda ores (default: fikur)
 TZ_NAME = os.environ.get("TZ_NAME", "Europe/Belgrade")
+BASIS0 = float(os.environ.get("BASIS0", "60"))            # diferenca fillestare Binance - Chainlink ($)
+SIM_ALL = os.environ.get("SIM_ALL", "0") == "1"           # 1 = simulo edhe kur nuk ka avantazh
 PAPER_FILE = os.environ.get("PAPER_FILE") or os.path.join(HERE, "paper.json")
 LOG_FILE = os.environ.get("LOG_FILE") or os.path.join(HERE, "hourly_log.csv")
 LOG_COLS = ["utc", "slug", "K", "K_src", "S", "m_left", "sigma_min", "p_up",
@@ -55,7 +57,7 @@ def norm_cdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def prob_up(S, K, sigma_abs, m_left, twap_known=None):
+def prob_up(S, K, sigma_abs, m_left, twap_known=None, extra_sd=0.0):
     """P(TWAP-60s i fundit >= K).  sigma_abs = devijimi standard ne $ per sqrt(minute).
     m_left = minuta deri ne mbyllje.  twap_known = mesatarja e minutave te fundit te marra
     deri tani (kur jemi brenda 60s te fundit), ose None.
@@ -70,6 +72,7 @@ def prob_up(S, K, sigma_abs, m_left, twap_known=None):
         a = twap_known if twap_known is not None else S
         mean = (1.0 - m) * a + m * S
         var = sigma_abs ** 2 * m ** 3 / 3.0
+    var += extra_sd ** 2                      # pasiguria e diferences Binance vs Chainlink
     if var <= 1e-12:
         return 1.0 if mean >= K else 0.0
     return norm_cdf((mean - K) / math.sqrt(var))
@@ -342,7 +345,20 @@ def pick_side(p_up, up_ask, dn_ask):
     return max(opts) if opts else None
 
 
-def strength(edge):
+def basis_estimate(hist):
+    """Diferenca tipike Binance - Chainlink ($) dhe pasiguria e saj. Perdor mediane te oreve te fundit."""
+    vals = [float(x) for x in hist][-12:]
+    vals = vals + [BASIS0] * max(0, 3 - len(vals))
+    vs = sorted(vals)
+    med = vs[len(vs) // 2] if len(vs) % 2 else (vs[len(vs) // 2 - 1] + vs[len(vs) // 2]) / 2
+    mu = sum(vals) / len(vals)
+    sd = math.sqrt(sum((v - mu) ** 2 for v in vals) / (len(vals) - 1))
+    return med, max(25.0, sd)
+
+
+def strength(edge, p=None):
+    if p is not None and abs(p - 0.5) < 0.08:
+        return "pa avantazh"          # modeli nuk ka pikepamje; "avantazhi" vjen vetem nga anesia e tregut
     if edge >= EDGE_MIN:
         return "FORTË"
     if edge >= 0.02:
@@ -350,17 +366,18 @@ def strength(edge):
     return "pa avantazh"
 
 
-def place_paper(st, slug, end, side, ask, edge, K, K_src):
+def place_paper(st, slug, end, side, ask, edge, K, K_src, adj=0.0, strong=None):
     stake = min(STAKE, st["balance"])
     if stake < 0.5:
         return False
     st["pending"] = dict(slug=slug, end=end, side=side, ask=ask, stake=stake, edge=edge,
-                         strong=edge >= EDGE_MIN, K=K, K_src=K_src)
+                         strong=(edge >= EDGE_MIN) if strong is None else strong, K=K, K_src=K_src, adj=adj)
     return True
 
 
 def settle_paper(st, final_price):
     pd = st["pending"]
+    final_price = final_price - (pd.get("adj", 0.0) if pd.get("K_src") == "meta" else 0.0)
     up = final_price >= pd["K"]
     won = (pd["side"] == "UP") == up
     pnl = pd["stake"] * (1.0 / pd["ask"] - 1.0) if won else -pd["stake"]
@@ -395,7 +412,7 @@ def stats_line(st):
     return s
 
 
-def hourly_text(now, S, K, K_src, m_left, pk, st, placed):
+def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0):
     from datetime import timedelta
     try:
         from zoneinfo import ZoneInfo
@@ -405,12 +422,16 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed):
     edge, side, p, ask = pk
     icon = "🟢" if side == "UP" else "🔴"
     lines = [f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}",
-             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge)})",
+             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge, p)})",
              f"Modeli: {p * 100:.0f}% | tregu: {ask * 100:.0f}¢ | avantazh: {edge * 100:+.0f}¢",
-             f"Çmimi: <code>{S:,.0f}</code> | niveli (K): <code>{K:,.2f}</code> "
+             f"Çmimi (Binance): <code>{S:,.0f}</code>"
+             + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src == "meta" and adj else "")
+             + f" | niveli (K): <code>{K:,.2f}</code> "
              f"({'Polymarket' if K_src == 'meta' else 'përafrim Binance'}) | mbeten {m_left:.0f} min"]
-    if edge < 0.02:
-        lines.append("⚠️ Tregu është thuajse i saktë; ky është vetëm drejtimi me pak më shumë gjasa.")
+    if strength(edge, p) == "pa avantazh":
+        lines.append("⚠️ Modeli nuk ka pikëpamje të qartë; mos e merr si sinjal.")
+    if not placed and st.get("pending") is None:
+        lines.append("Simulim: nuk hyra këtë orë (pa avantazh)")
     if placed:
         lines.append(f"Simulim: hyra ${st['pending']['stake']:.2f} në {side} @{ask:.2f}")
     for t in st["unreported"][-3:]:
@@ -455,7 +476,8 @@ def run():
              + f"\nMesazhi vjen çdo orë ne minuten {SIGNAL_MIN:.0f}. " + stats_line(st))
     market, ticks = None, deque()
     alerted, last_min, sigma_cache = set(), -1, None
-    own_open = {}                      # {window_start: cmimi i pare i ores}
+    own_open, own_valid = {}, {}      # {window_start: cmimi i pare i ores}, a u pa brenda 20s nga fillimi
+    basis_done = set()
 
     while True:
         t0 = time.time()
@@ -478,7 +500,8 @@ def run():
             ticks.append((now, S))
             while ticks and ticks[0][0] < now - 70:
                 ticks.popleft()
-            own_open.setdefault(ws, S)
+            if ws not in own_open:
+                own_open[ws], own_valid[ws] = S, (now - ws < 20)
             if market.K_src != "meta" and now - market.last_meta_try >= 30:
                 market.last_meta_try = now
                 try:
@@ -494,6 +517,15 @@ def run():
                 else:
                     market.K, market.K_src = (hour_open_binance(ws) or own_open[ws]), "binance"
 
+            if (market.K_src == "meta" and ws not in basis_done and own_valid.get(ws)
+                    and abs(own_open[ws] - market.K) < 400):
+                basis_done.add(ws)
+                st["basis"] = (st.get("basis", []) + [round(own_open[ws] - market.K, 2)])[-24:]
+                save_paper(st)
+            basis, basis_sd = basis_estimate(st.get("basis", []))
+            adj = basis if market.K_src == "meta" else 0.0         # korrigjo vetem kur K vjen nga Polymarket
+            extra = basis_sd if market.K_src == "meta" else 0.0
+
             minute = int(now // 60)
             if minute != last_min or sigma_cache is None:
                 kl = klines_1m()
@@ -504,7 +536,8 @@ def run():
             if m_left < 1.0:
                 recent = [p for (t, p) in ticks if t >= end - 60]
                 known = sum(recent) / len(recent) if recent else None
-            p = prob_up(S, market.K, sigma_cache * S, m_left, known)
+            p = prob_up(S - adj, market.K, sigma_cache * S, m_left,
+                        None if known is None else known - adj, extra)
             ub, ua, db, da = market.books()
             pd = st["pending"]
             if pd and now >= pd["end"] + 3:                 # mbyll tregtimin e simuluar te ores se kaluar
@@ -518,9 +551,11 @@ def run():
             if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10:
                 pk = pick_side(p, ua, da)
                 if pk:
-                    placed = st["pending"] is None and place_paper(
-                        st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src)
-                    if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed)):
+                    has_view = strength(pk[0], pk[2]) != "pa avantazh"
+                    placed = (SIM_ALL or has_view) and st["pending"] is None and place_paper(
+                        st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src, adj,
+                        strong=has_view and pk[0] >= EDGE_MIN)
+                    if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed, adj)):
                         st["last_sent"] = market.slug
                         st["unreported"] = []
                         save_paper(st)
