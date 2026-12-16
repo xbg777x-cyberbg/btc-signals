@@ -18,6 +18,7 @@ SHENIM: Binance nuk eshte burimi zyrtar; mund te dallojne disa dollare. Kur cmim
 nivelit, ky model nuk eshte i sigurt. Jo keshille tregtimi.
 """
 import csv
+import subprocess
 import json
 import math
 import os
@@ -335,6 +336,22 @@ def save_paper(st, path=None):
     os.replace(tmp, path)
 
 
+def git_sync(msg="log"):
+    """Ruan regjistrin + gjendjen ne repo gjate punes (vetem kur GIT_SYNC=1), qe rinisjet te mos humbasin gjendjen."""
+    if os.environ.get("GIT_SYNC") != "1":
+        return
+    try:
+        for f in (LOG_FILE, PAPER_FILE):
+            if os.path.exists(f):
+                subprocess.run(["git", "add", f], cwd=HERE, timeout=30, check=False)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=HERE, timeout=30).returncode != 0:
+            subprocess.run(["git", "commit", "-q", "-m", msg], cwd=HERE, timeout=30, check=True)
+            subprocess.run(["git", "pull", "--rebase", "-q"], cwd=HERE, timeout=60, check=False)
+            subprocess.run(["git", "push", "-q"], cwd=HERE, timeout=60, check=True)
+    except Exception as e:
+        print(f"[git] {type(e).__name__}")
+
+
 def pick_side(p_up, up_ask, dn_ask):
     """Zgjedh anen me avantazhin me te madh (modeli - cmimi). Kthen (edge, side, p, ask) ose None."""
     p_up = min(max(p_up, 0.05), 0.95)
@@ -356,7 +373,12 @@ def basis_estimate(hist):
     return med, max(25.0, sd)
 
 
-def strength(edge, p=None):
+ASK_LO, ASK_HI = 0.25, 0.85     # jashte ketij intervali mos u beso "avantazhit" (anesi e modelit ndaj bishtave)
+
+
+def strength(edge, p=None, ask=None):
+    if ask is not None and not (ASK_LO <= ask <= ASK_HI):
+        return "pa avantazh"
     if p is not None and abs(p - 0.5) < 0.08:
         return "pa avantazh"          # modeli nuk ka pikepamje; "avantazhi" vjen vetem nga anesia e tregut
     if edge >= EDGE_MIN:
@@ -376,9 +398,19 @@ def place_paper(st, slug, end, side, ask, edge, K, K_src, adj=0.0, strong=None):
 
 
 def settle_paper(st, final_price):
+    """Perafrim: TWAP-i i fundit nga Binance (minus korrigjimi)."""
     pd = st["pending"]
     final_price = final_price - (pd.get("adj", 0.0) if pd.get("K_src") == "meta" else 0.0)
-    up = final_price >= pd["K"]
+    return _settle(st, final_price >= pd["K"], final_price)
+
+
+def settle_exact(st, next_K):
+    """E sakte: TWAP-i perfundimtar i kesaj ore = Price To Beat i ores tjeter (njesoj per Polymarket)."""
+    return _settle(st, next_K >= st["pending"]["K"], next_K)
+
+
+def _settle(st, up, final_price):
+    pd = st["pending"]
     won = (pd["side"] == "UP") == up
     pnl = pd["stake"] * (1.0 / pd["ask"] - 1.0) if won else -pd["stake"]
     st["balance"] += pnl
@@ -422,13 +454,13 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0):
     edge, side, p, ask = pk
     icon = "🟢" if side == "UP" else "🔴"
     lines = [f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}",
-             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge, p)})",
+             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge, p, ask)})",
              f"Modeli: {p * 100:.0f}% | tregu: {ask * 100:.0f}¢ | avantazh: {edge * 100:+.0f}¢",
              f"Çmimi (Binance): <code>{S:,.0f}</code>"
              + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src == "meta" and adj else "")
              + f" | niveli (K): <code>{K:,.2f}</code> "
              f"({'Polymarket' if K_src == 'meta' else 'përafrim Binance'}) | mbeten {m_left:.0f} min"]
-    if strength(edge, p) == "pa avantazh":
+    if strength(edge, p, ask) == "pa avantazh":
         lines.append("⚠️ Modeli nuk ka pikëpamje të qartë; mos e merr si sinjal.")
     if not placed and st.get("pending") is None:
         lines.append("Simulim: nuk hyra këtë orë (pa avantazh)")
@@ -542,17 +574,22 @@ def run():
             pd = st["pending"]
             if pd and now >= pd["end"] + 3:                 # mbyll tregtimin e simuluar te ores se kaluar
                 try:
-                    fp = final_price(pd["end"], ticks)
-                    if fp is not None:
-                        settle_paper(st, fp)
+                    if (market.K_src == "meta" and pd.get("K_src") == "meta"
+                            and market.slug.endswith(str(pd["end"]))):
+                        settle_exact(st, market.K)          # rezultati i sakte (K i ores se re)
                         save_paper(st)
+                    elif now >= pd["end"] + 600 or pd.get("K_src") != "meta":
+                        fp = final_price(pd["end"], ticks)  # perafrim nese K i ri nuk del
+                        if fp is not None:
+                            settle_paper(st, fp)
+                            save_paper(st)
                 except Exception as e:
                     print(f"[settle] {type(e).__name__}: {e}")
             wait_meta = market.K_src != "meta" and now - ws < (SIGNAL_MIN + 5) * 60   # prit deri 5 min per K nga Polymarket
             if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10 and not wait_meta:
                 pk = pick_side(p, ua, da)
                 if pk:
-                    has_view = strength(pk[0], pk[2]) != "pa avantazh"
+                    has_view = strength(pk[0], pk[2], pk[3]) != "pa avantazh"
                     placed = (SIM_ALL or has_view) and st["pending"] is None and place_paper(
                         st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src, adj,
                         strong=has_view and pk[0] >= EDGE_MIN)
@@ -560,6 +597,7 @@ def run():
                         st["last_sent"] = market.slug
                         st["unreported"] = []
                         save_paper(st)
+                        git_sync("log")
                     elif placed:
                         st["pending"] = None                # mesazhi deshtoi - provo perseri
             side, edge, ask = decide(p, ua, da, m_left) if ALERTS else (None, 0.0, None)
