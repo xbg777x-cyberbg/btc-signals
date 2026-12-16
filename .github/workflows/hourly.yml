@@ -19,6 +19,10 @@ jobs:
         with: {python-version: "3.12"}
       - name: Mbaj kohen e fillimit
         run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Konfigurimi i git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Run bot
         run: python btc_hourly_bot.py
         env:
@@ -29,6 +33,7 @@ jobs:
           STAKE: "5"
           START_BAL: "100"
           TZ_NAME: "Europe/Belgrade"
+          GIT_SYNC: "1"
       - name: Ruaj regjistrin
         if: always()
         run: |
