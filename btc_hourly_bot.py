@@ -17,8 +17,13 @@ Rregullat e tregut: Up nese TWAP 60s i Chainlink BTC/USD ne fund te ores >= TWAP
 SHENIM: Binance nuk eshte burimi zyrtar; mund te dallojne disa dollare. Kur cmimi eshte afer
 nivelit, ky model nuk eshte i sigurt. Jo keshille tregtimi.
 """
+import base64
 import csv
+import socket
+import ssl
+import struct
 import subprocess
+import threading
 import json
 import math
 import os
@@ -48,8 +53,10 @@ BASIS0 = float(os.environ.get("BASIS0", "60"))            # diferenca fillestare
 SIM_ALL = os.environ.get("SIM_ALL", "0") == "1"           # 1 = simulo edhe kur nuk ka avantazh
 PAPER_FILE = os.environ.get("PAPER_FILE") or os.path.join(HERE, "paper.json")
 LOG_FILE = os.environ.get("LOG_FILE") or os.path.join(HERE, "hourly_log.csv")
+USE_FEED = os.environ.get("FEED", "1") != "0"            # 0 = mos perdor burimin live te Chainlink
 LOG_COLS = ["utc", "slug", "K", "K_src", "S", "m_left", "sigma_min", "p_up",
-            "up_bid", "up_ask", "dn_bid", "dn_ask", "signal"]
+            "up_bid", "up_ask", "dn_bid", "dn_ask", "signal",
+            "cl_twap", "basis_live", "cl_K"]
 BINANCE_HOSTS = ["https://data-api.binance.vision", "https://api.binance.com"]
 
 
@@ -179,13 +186,258 @@ def telegram(text):
         return False
 
 
+_header_ok = set()
+
+
+def _ensure_header():
+    """Nese skedari ekziston me kolona me te vjetra, i zgjeron (rreshtat e vjeter mbushen bosh)."""
+    if LOG_FILE in _header_ok or not os.path.exists(LOG_FILE):
+        return
+    _header_ok.add(LOG_FILE)
+    with open(LOG_FILE, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    if not rows or rows[0] == LOG_COLS:
+        return
+    old = rows[0]
+    out = [LOG_COLS]
+    for r in rows[1:]:
+        d = dict(zip(old, r))
+        out.append([d.get(c, "") for c in LOG_COLS])
+    tmp = LOG_FILE + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(out)
+    os.replace(tmp, LOG_FILE)
+
+
 def log_row(row):
+    _ensure_header()
     new = not os.path.exists(LOG_FILE)
     with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
             w.writerow(LOG_COLS)
         w.writerow([row.get(c, "") for c in LOG_COLS])
+
+
+# ------------------------------------------------------------------ burimi live i Chainlink (Polymarket RTDS)
+class MiniWS:
+    """Klient WebSocket minimal (vetem stdlib) - qe te mos duhet asnje paketë shtesë."""
+
+    def __init__(self, url, timeout=5):
+        u = urllib.parse.urlparse(url)
+        self.tls = u.scheme == "wss"
+        self.host = u.hostname
+        self.port = u.port or (443 if self.tls else 80)
+        self.path = (u.path or "/") + (("?" + u.query) if u.query else "")
+        self.timeout = timeout
+        self.sock = None
+        self.buf = b""
+        self._msg, self._mop = b"", None
+
+    def connect(self):
+        s = socket.create_connection((self.host, self.port), timeout=10)
+        if self.tls:
+            s = ssl.create_default_context().wrap_socket(s, server_hostname=self.host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET {self.path} HTTP/1.1\r\nHost: {self.host}\r\nUpgrade: websocket\r\n"
+                   f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                   f"User-Agent: btc-hourly-bot/1.0\r\n\r\n").encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            ch = s.recv(4096)
+            if not ch or len(data) > 65536:
+                raise ConnectionError("handshake deshtoi")
+            data += ch
+        head, _, rest = data.partition(b"\r\n\r\n")
+        if b"101" not in head.split(b"\r\n")[0]:
+            raise ConnectionError("handshake i refuzuar")
+        self.buf = rest
+        s.settimeout(self.timeout)
+        self.sock = s
+
+    def send(self, payload, op=1):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        n = len(payload)
+        hdr = bytes([0x80 | op])
+        if n < 126:
+            hdr += bytes([0x80 | n])
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def _need(self, n):
+        while len(self.buf) < n:
+            ch = self.sock.recv(65536)
+            if not ch:
+                raise ConnectionError("lidhja u mbyll")
+            self.buf += ch
+
+    def recv(self):
+        """(opcode, bytes) per nje mesazh te plote, ose None nese s'ka te dhena brenda timeout."""
+        while True:
+            try:
+                self._need(2)
+                fin, n, off = self.buf[0] & 0x80, self.buf[1] & 0x7F, 2
+                op = self.buf[0] & 0x0F
+                if n == 126:
+                    self._need(4)
+                    n, off = struct.unpack(">H", self.buf[2:4])[0], 4
+                elif n == 127:
+                    self._need(10)
+                    n, off = struct.unpack(">Q", self.buf[2:10])[0], 10
+                if self.buf[1] & 0x80:
+                    off += 4                                   # serveri normalisht nuk maskon
+                self._need(off + n)
+            except (socket.timeout, TimeoutError):
+                return None
+            payload = self.buf[off:off + n]
+            self.buf = self.buf[off + n:]
+            if op == 8:
+                raise ConnectionError("serveri e mbylli lidhjen")
+            if op == 9:
+                self.send(payload, 10)
+                continue
+            if op == 10:
+                continue
+            if op != 0:
+                self._mop, self._msg = op, payload
+            else:
+                self._msg += payload
+            if fin:
+                out, self._msg = (self._mop or 1, self._msg), b""
+                return out
+
+    def close(self):
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+
+
+class ChainFeed:
+    """Lexon cmimin BTC/USD te Chainlink (TWAP 60s dhe cmimin spot) nga Polymarket RTDS, ne nje thread."""
+    URL = os.environ.get("RTDS_URL", "wss://ws-live-data.polymarket.com")
+
+    def __init__(self, url=None):
+        self.url = url or self.URL
+        self.series = {"twap": deque(maxlen=3000), "cl": deque(maxlen=3000)}
+        self.seen = {"twap": 0.0, "cl": 0.0}       # koha e marrjes se mesazhit te fundit
+        self.msgs, self.err, self._stop = 0, "", False
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop(self):
+        self._stop = True
+
+    @staticmethod
+    def subs():
+        return [{"action": "subscribe", "subscriptions": [{"topic": "crypto_prices_twap_sixty", "type": "*"}]},
+                {"action": "subscribe", "subscriptions": [
+                    {"topic": "crypto_prices_chainlink", "type": "*", "filters": json.dumps({"symbol": "btc/usd"})}]}]
+
+    def _loop(self):
+        delay = 2
+        while not self._stop:
+            ws = MiniWS(self.url)
+            try:
+                ws.connect()
+                for sub in self.subs():
+                    ws.send(json.dumps(sub))
+                t_conn = last_ping = time.time()
+                delay = 2
+                while not self._stop:
+                    r = ws.recv()
+                    now = time.time()
+                    if now - last_ping >= 5:
+                        ws.send("PING")
+                        last_ping = now
+                    if r and r[0] == 1:
+                        self._on_text(r[1].decode("utf-8", "replace"))
+                    if now - max(t_conn, *self.seen.values()) > 60:
+                        raise TimeoutError("pa te dhena 60s")
+            except Exception as e:
+                self.err = type(e).__name__
+            ws.close()
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+
+    def _on_text(self, txt):
+        try:
+            d = json.loads(txt)
+        except ValueError:
+            return
+        if not isinstance(d, dict):
+            return
+        topic = str(d.get("topic", "")).lower()
+        kind = "twap" if "twap" in topic else "cl" if "chainlink" in topic else None
+        pl = d.get("payload")
+        if kind is None or not isinstance(pl, (dict, list)):
+            return
+        items = pl.get("data") if isinstance(pl, dict) and isinstance(pl.get("data"), list) else (
+            pl if isinstance(pl, list) else [pl])
+        now = time.time()
+        top_sym = str(pl.get("symbol", "")) if isinstance(pl, dict) else ""
+        for it in items:
+            try:
+                if "btc" not in str(it.get("symbol") or top_sym).lower():
+                    continue
+                val = float(it["value"])
+                ts = float(it.get("timestamp") or now * 1000)
+                ts = ts / 1000.0 if ts > 1e11 else ts
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            self.series[kind].append((ts, val))
+            self.seen[kind] = now
+            self.msgs += 1
+
+    def latest(self, kind="twap", max_age=15.0):
+        dq = self.series[kind]
+        if not dq or time.time() - self.seen[kind] > max_age:
+            return None
+        return dq[-1]
+
+    def at(self, t, tol=15.0, kind="twap"):
+        pts = list(self.series[kind])
+        if not pts:
+            return None
+        ts, v = min(pts, key=lambda x: abs(x[0] - t))
+        return v if abs(ts - t) <= tol else None
+
+
+def live_basis_sample(feed, ticks, now=None):
+    """Binance (mesatarja 60s) minus Chainlink TWAP 60s ne te njejten dritare. Kthen $ ose None."""
+    if feed is None:
+        return None
+    now = now or time.time()
+    lt = feed.latest("twap", 15.0)
+    if not lt:
+        return None
+    ts, val = lt
+    if now - ts > 40 or ts > now + 5:
+        return None
+    win = [(t, p) for (t, p) in ticks if ts - 60 <= t <= ts]
+    if len(win) < 8 or min(t for t, _ in win) > ts - 45:
+        return None
+    b = sum(p for _, p in win) / len(win) - val
+    return b if abs(b) < 400 else None
+
+
+def live_basis_estimate(samples, now=None, window=300.0, min_n=12):
+    """(mediana, sd) e mostrave live te 5 minutave te fundit, ose None."""
+    now = now or time.time()
+    vals = sorted(v for (t, v) in samples if now - t <= window)
+    if len(vals) < min_n:
+        return None
+    med = vals[len(vals) // 2] if len(vals) % 2 else (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2
+    mu = sum(vals) / len(vals)
+    sd = math.sqrt(sum((v - mu) ** 2 for v in vals) / (len(vals) - 1))
+    return med, max(12.0, sd)
 
 
 # ------------------------------------------------------------------ Polymarket (API publike, pa SDK)
@@ -444,7 +696,7 @@ def stats_line(st):
     return s
 
 
-def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0):
+def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=False):
     from datetime import timedelta
     try:
         from zoneinfo import ZoneInfo
@@ -457,9 +709,11 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0):
              f"Rekomandim: {icon} <b>{side}</b> ({strength(edge, p, ask)})",
              f"Modeli: {p * 100:.0f}% | tregu: {ask * 100:.0f}¢ | avantazh: {edge * 100:+.0f}¢",
              f"Çmimi (Binance): <code>{S:,.0f}</code>"
-             + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src == "meta" and adj else "")
+             + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src in ("meta", "cl") and adj else "")
              + f" | niveli (K): <code>{K:,.2f}</code> "
-             f"({'Polymarket' if K_src == 'meta' else 'përafrim Binance'}) | mbeten {m_left:.0f} min"]
+             f"({ {'meta': 'Polymarket', 'cl': 'Chainlink live'}.get(K_src, 'përafrim Binance') }) | mbeten {m_left:.0f} min"]
+    if K_src in ("meta", "cl") and adj:
+        lines.append(f"Diferenca Binance−Chainlink: {adj:+.0f}$ ({'matur live' if basis_live else 'vlerësim nga orët e kaluara'})")
     if strength(edge, p, ask) == "pa avantazh":
         lines.append("⚠️ Modeli nuk ka pikëpamje të qartë; mos e merr si sinjal.")
     if not placed and st.get("pending") is None:
@@ -474,9 +728,18 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0):
     return "\n".join(lines)
 
 
-def selfcheck(client):
+def selfcheck(client, feed=None):
     """Kontroll i shpejte ne fillim; rezultati shkon ne Telegram."""
     out = []
+    if feed is not None:
+        for _ in range(12):                      # pritje deri ~6s per mesazhin e pare
+            if feed.latest("twap", 60) or feed.latest("cl", 60):
+                break
+            time.sleep(0.5)
+        lt, lc = feed.latest("twap", 60), feed.latest("cl", 60)
+        out.append("Chainlink live: " + (
+            f"OK (TWAP {lt[1]:,.2f}" + (f", spot {lc[1]:,.2f}" if lc else "") + ")" if (lt or lc)
+            else f"nuk u lidh ({feed.err or 'pa te dhena'}) - perdor vleresimin"))
     try:
         out.append(f"Binance: OK ({spot():,.0f})")
     except Exception as e:
@@ -504,7 +767,12 @@ def run():
     started = time.time()
     run_for = float(os.environ.get("RUN_MINUTES", "0")) * 60
     st = load_paper()
-    telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale + simulim, pa para).\n" + selfcheck(client)
+    feed = None
+    if USE_FEED:
+        feed = ChainFeed()
+        feed.start()
+    live_samples, last_live_ts = deque(maxlen=200), None
+    telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale + simulim, pa para).\n" + selfcheck(client, feed)
              + f"\nMesazhi vjen çdo orë ne minuten {SIGNAL_MIN:.0f}. " + stats_line(st))
     market, ticks = None, deque()
     alerted, last_min, sigma_cache = set(), -1, None
@@ -530,8 +798,13 @@ def run():
                     continue
             S = spot()
             ticks.append((now, S))
-            while ticks and ticks[0][0] < now - 70:
+            while ticks and ticks[0][0] < now - 110:
                 ticks.popleft()
+            lb = live_basis_sample(feed, ticks, now)
+            lt = feed.latest("twap", 15.0) if feed else None
+            if lb is not None and lt and lt[0] != last_live_ts:
+                last_live_ts = lt[0]
+                live_samples.append((now, lb))
             if ws not in own_open:
                 own_open[ws], own_valid[ws] = S, (now - ws < 20)
             if market.K_src != "meta" and now - market.last_meta_try >= 30:
@@ -544,7 +817,10 @@ def run():
                 except Exception:
                     pass
             if market.K is None:
-                if now - ws < 20:
+                kcl = feed.at(ws, 15.0) if feed else None
+                if kcl:
+                    market.K, market.K_src = kcl, "cl"
+                elif now - ws < 20:
                     market.K, market.K_src = own_open[ws], "own"
                 else:
                     market.K, market.K_src = (hour_open_binance(ws) or own_open[ws]), "binance"
@@ -555,8 +831,12 @@ def run():
                 st["basis"] = (st.get("basis", []) + [round(own_open[ws] - market.K, 2)])[-24:]
                 save_paper(st)
             basis, basis_sd = basis_estimate(st.get("basis", []))
-            adj = basis if market.K_src == "meta" else 0.0         # korrigjo vetem kur K vjen nga Polymarket
-            extra = basis_sd if market.K_src == "meta" else 0.0
+            live = live_basis_estimate(live_samples, now)
+            if live:
+                basis, basis_sd = live                                 # diference e matur live (Chainlink)
+            chain_k = market.K_src in ("meta", "cl")
+            adj = basis if chain_k else 0.0                            # korrigjo vetem kur K vjen nga Chainlink/Polymarket
+            extra = basis_sd if chain_k else 0.0
 
             minute = int(now // 60)
             if minute != last_min or sigma_cache is None:
@@ -593,7 +873,8 @@ def run():
                     placed = (SIM_ALL or has_view) and st["pending"] is None and place_paper(
                         st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src, adj,
                         strong=has_view and pk[0] >= EDGE_MIN)
-                    if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed, adj)):
+                    if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed, adj,
+                                            basis_live=bool(live))):
                         st["last_sent"] = market.slug
                         st["unreported"] = []
                         save_paper(st)
@@ -617,7 +898,10 @@ def run():
                 log_row(dict(utc=datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M"),
                              slug=market.slug, K=market.K, K_src=market.K_src, S=f"{S:.2f}",
                              m_left=f"{m_left:.1f}", sigma_min=f"{sigma_cache:.6f}", p_up=f"{p:.4f}",
-                             up_bid=ub, up_ask=ua, dn_bid=db, dn_ask=da, signal=sig_txt))
+                             up_bid=ub, up_ask=ua, dn_bid=db, dn_ask=da, signal=sig_txt,
+                             cl_twap="" if not lt else f"{lt[1]:.2f}",
+                             basis_live="" if not live else f"{live[0]:.1f}",
+                             cl_K="" if not feed or feed.at(ws, 15.0) is None else f"{feed.at(ws, 15.0):.2f}"))
         except KeyboardInterrupt:
             print("U ndal.")
             return
