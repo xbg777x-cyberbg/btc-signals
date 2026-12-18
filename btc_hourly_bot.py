@@ -696,7 +696,16 @@ def stats_line(st):
     return s
 
 
-def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=False):
+def dir_stats(st):
+    d = st.get("dirs", [])
+    if not d:
+        return ""
+    w = sum(1 for x in d if x["won"])
+    return f"Drejtimi i modelit (çdo orë): {w}/{len(d)} ({w * 100 // len(d)}%)"
+
+
+def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=False,
+                p_up=None, up_ask=None, dn_ask=None):
     from datetime import timedelta
     try:
         from zoneinfo import ZoneInfo
@@ -704,18 +713,28 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=Fa
     except Exception:
         local = datetime.fromtimestamp(now, timezone(timedelta(hours=1)))
     edge, side, p, ask = pk
-    icon = "🟢" if side == "UP" else "🔴"
+    if p_up is None:
+        p_up = p if side == "UP" else 1.0 - p
+    dirn = "UP" if p_up >= 0.5 else "DOWN"
+    pdir = p_up if dirn == "UP" else 1.0 - p_up
+    icon = "🟢" if dirn == "UP" else "🔴"
+    sicon = "🟢" if side == "UP" else "🔴"
+    stg = strength(edge, p, ask)
     lines = [f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}",
-             f"Rekomandim: {icon} <b>{side}</b> ({strength(edge, p, ask)})",
-             f"Modeli: {p * 100:.0f}% | tregu: {ask * 100:.0f}¢ | avantazh: {edge * 100:+.0f}¢",
-             f"Çmimi (Binance): <code>{S:,.0f}</code>"
-             + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src in ("meta", "cl") and adj else "")
-             + f" | niveli (K): <code>{K:,.2f}</code> "
-             f"({ {'meta': 'Polymarket', 'cl': 'Chainlink live'}.get(K_src, 'përafrim Binance') }) | mbeten {m_left:.0f} min"]
+             f"Drejtimi më i mundshëm: {icon} <b>{dirn}</b> (modeli {pdir * 100:.0f}%)"]
+    if up_ask is not None and dn_ask is not None:
+        lines.append(f"Tregu: UP {up_ask * 100:.0f}¢ / DOWN {dn_ask * 100:.0f}¢")
+    if stg == "pa avantazh":
+        lines.append("⚠️ Pa avantazh kundrejt tregut: drejtimi është vetëm prirja e modelit, jo vlerë.")
+    else:
+        lines.append(f"Vlerë kundrejt tregut: {sicon} <b>{side}</b> @{ask * 100:.0f}¢, "
+                     f"avantazh {edge * 100:+.0f}¢ ({stg})")
+    lines.append(f"Çmimi (Binance): <code>{S:,.0f}</code>"
+                 + (f" ≈ Chainlink <code>{S - adj:,.0f}</code>" if K_src in ("meta", "cl") and adj else "")
+                 + f" | niveli (K): <code>{K:,.2f}</code> "
+                 f"({ {'meta': 'Polymarket', 'cl': 'Chainlink live'}.get(K_src, 'përafrim Binance') }) | mbeten {m_left:.0f} min")
     if K_src in ("meta", "cl") and adj:
         lines.append(f"Diferenca Binance−Chainlink: {adj:+.0f}$ ({'matur live' if basis_live else 'vlerësim nga orët e kaluara'})")
-    if strength(edge, p, ask) == "pa avantazh":
-        lines.append("⚠️ Modeli nuk ka pikëpamje të qartë; mos e merr si sinjal.")
     if not placed and st.get("pending") is None:
         lines.append("Simulim: nuk hyra këtë orë (pa avantazh)")
     if placed:
@@ -723,6 +742,9 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=Fa
     for t in st["unreported"][-3:]:
         lines.append(f"Ora e kaluar: {t['side']} @{t['ask']:.2f} → {'✅ FITOI' if t['won'] else '❌ HUMBI'} "
                      f"{t['pnl']:+.2f}$")
+    ds = dir_stats(st)
+    if ds:
+        lines.append(ds)
     lines.append(stats_line(st))
     lines.append("<i>Vetëm simulim, jo këshillë tregtimi. Çmimi vjen nga Binance, jo Chainlink.</i>")
     return "\n".join(lines)
@@ -865,6 +887,15 @@ def run():
                             save_paper(st)
                 except Exception as e:
                     print(f"[settle] {type(e).__name__}: {e}")
+            dp = st.get("dir_pending")
+            if dp and now >= dp["end"] + 3 and market.K_src == "meta" and market.slug.endswith(str(dp["end"])):
+                st.setdefault("dirs", []).append(
+                    {"end": dp["end"], "side": dp["side"], "won": (market.K >= dp["K"]) == (dp["side"] == "UP")})
+                st["dirs"] = st["dirs"][-500:]
+                st["dir_pending"] = None
+                save_paper(st)
+            elif dp and now >= dp["end"] + 900:
+                st["dir_pending"] = None                    # K i ri nuk doli - hidhe
             wait_meta = market.K_src != "meta" and now - ws < (SIGNAL_MIN + 5) * 60   # prit deri 5 min per K nga Polymarket
             if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10 and not wait_meta:
                 pk = pick_side(p, ua, da)
@@ -874,8 +905,10 @@ def run():
                         st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src, adj,
                         strong=has_view and pk[0] >= EDGE_MIN)
                     if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed, adj,
-                                            basis_live=bool(live))):
+                                            basis_live=bool(live), p_up=p, up_ask=ua, dn_ask=da)):
                         st["last_sent"] = market.slug
+                        if market.K_src == "meta":              # kujto drejtimin per ta vleresuar ne fund te ores
+                            st["dir_pending"] = {"end": end, "K": market.K, "side": "UP" if p >= 0.5 else "DOWN"}
                         st["unreported"] = []
                         save_paper(st)
                         git_sync("log")
