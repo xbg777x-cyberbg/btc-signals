@@ -44,6 +44,12 @@ EDGE_MIN = float(os.environ.get("EDGE_MIN", "0.07"))     # modeli - cmimi i treg
 ASK_MIN, ASK_MAX = 0.15, 0.90                             # mos blej shume te lire / shume te shtrenjte
 MIN_LEFT, MAX_LEFT = 3.0, 50.0                            # minuta te mbetura per sinjal
 SIGMA_FLOOR = 0.00004       # vlere minimale e paqendrueshmerise per minute (relative)
+EARLY_FROM = float(os.environ.get("EARLY_FROM", "1"))    # minuta e hershme kur lejohet sinjali nese modeli eshte i sigurt
+EARLY_CONF = float(os.environ.get("EARLY_CONF", "0.70")) # sigurija minimale e modelit per sinjal te hershem (>=1 = fikur)
+SAFE_CONF = float(os.environ.get("SAFE_CONF", "0.80"))   # modaliteti "i sigurt": dergo vetem kur modeli >= kete (>=1 = fikur, sjellja e vjeter)
+SAFE_UNTIL = float(os.environ.get("SAFE_UNTIL", "5"))   # deri ne cilen minute kerkon sinjal te sigurt
+NOTE_NONE = os.environ.get("NOTE_NONE", "0") == "1"      # dergo nje rresht kur ora kalon pa sinjal te sigurt
+WAIT_META = os.environ.get("WAIT_META", "0") == "1"      # 1 = prit Price To Beat nga Polymarket para mesazhit (vonon ~1-6 min)
 SIGNAL_MIN = float(os.environ.get("SIGNAL_MIN", "5"))    # minuta e ores kur dergohet mesazhi
 STAKE = float(os.environ.get("STAKE", "5"))               # $ virtuale per ore (simulim)
 START_BAL = float(os.environ.get("START_BAL", "100"))     # bilanci fillestar virtual
@@ -653,7 +659,27 @@ def settle_paper(st, final_price):
     """Perafrim: TWAP-i i fundit nga Binance (minus korrigjimi)."""
     pd = st["pending"]
     final_price = final_price - (pd.get("adj", 0.0) if pd.get("K_src") == "meta" else 0.0)
-    return _settle(st, final_price >= pd["K"], final_price)
+    tr = _settle(st, final_price >= pd["K"], final_price)
+    if pd.get("K_src") == "meta":
+        tr["approx"] = True                         # do korrigjohet kur dalë K e ores tjeter nga Polymarket
+    return tr
+
+
+def recheck_trades(st, K_now, slug):
+    """Nese nje baste u mbyll me perafrim, korrigjo-e me rezultatin e sakte (K i ores se re). True nese ndryshoi diçka."""
+    changed = False
+    for tr in st["trades"][-4:]:
+        if tr.get("approx") and slug.endswith(str(tr["end"])):
+            up = K_now >= tr["K"]
+            won = (tr["side"] == "UP") == up
+            if won != tr["won"]:
+                st["balance"] -= tr["pnl"]
+                pnl = tr["stake"] * (1.0 / tr["ask"] - 1.0) if won else -tr["stake"]
+                st["balance"] += pnl
+                tr.update(won=won, pnl=pnl, final=K_now)
+            tr["approx"] = False
+            changed = True
+    return changed
 
 
 def settle_exact(st, next_K):
@@ -705,7 +731,7 @@ def dir_stats(st):
 
 
 def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=False,
-                p_up=None, up_ask=None, dn_ask=None):
+                p_up=None, up_ask=None, dn_ask=None, early=False, minute_now=None, safe=False):
     from datetime import timedelta
     try:
         from zoneinfo import ZoneInfo
@@ -720,7 +746,12 @@ def hourly_text(now, S, K, K_src, m_left, pk, st, placed, adj=0.0, basis_live=Fa
     icon = "🟢" if dirn == "UP" else "🔴"
     sicon = "🟢" if side == "UP" else "🔴"
     stg = strength(edge, p, ask)
-    lines = [f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}",
+    head = f"🕐 <b>BTC Up/Down 1h</b> — {local.strftime('%H:%M')}"
+    if safe and minute_now is not None:
+        head = (f"✅ <b>BTC Up/Down 1h — SINJAL I SIGURT</b> (minuta {minute_now:.0f}) — {local.strftime('%H:%M')}")
+    elif early and minute_now is not None:
+        head = f"⚡ <b>BTC Up/Down 1h — sinjal i hershëm</b> (minuta {minute_now:.0f}) — {local.strftime('%H:%M')}"
+    lines = [head,
              f"Drejtimi më i mundshëm: {icon} <b>{dirn}</b> (modeli {pdir * 100:.0f}%)"]
     if up_ask is not None and dn_ask is not None:
         lines.append(f"Tregu: UP {up_ask * 100:.0f}¢ / DOWN {dn_ask * 100:.0f}¢")
@@ -795,7 +826,10 @@ def run():
         feed.start()
     live_samples, last_live_ts = deque(maxlen=200), None
     telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale + simulim, pa para).\n" + selfcheck(client, feed)
-             + f"\nMesazhi vjen çdo orë ne minuten {SIGNAL_MIN:.0f}. " + stats_line(st))
+             + (f"\nSinjal vetem kur modeli eshte >= {SAFE_CONF*100:.0f}% i sigurt (minuta 1-{SAFE_UNTIL:.0f}); "
+               f"nese s'arrihet, ora kalon pa sinjal. " if SAFE_CONF < 1.0 else
+               f"\nMesazhi vjen çdo orë ne minuten {SIGNAL_MIN:.0f}, ose me heret (⚡) kur modeli eshte >= {EARLY_CONF*100:.0f}% i sigurt. ")
+            + stats_line(st))
     market, ticks = None, deque()
     alerted, last_min, sigma_cache = set(), -1, None
     own_open, own_valid = {}, {}      # {window_start: cmimi i pare i ores}, a u pa brenda 20s nga fillimi
@@ -874,30 +908,54 @@ def run():
                         None if known is None else known - adj, extra)
             ub, ua, db, da = market.books()
             pd = st["pending"]
+            if market.K_src == "meta":                       # kur del K nga Polymarket, ngrite K-ne e bastit/drejtimit te ores aktuale
+                if pd and pd.get("K_src") != "meta" and market.slug.endswith(str(pd["end"] - 3600)):
+                    pd["K"], pd["K_src"], pd["adj"] = market.K, "meta", basis
+                    save_paper(st)
+                for d0 in st.get("dirq", []):
+                    if d0.get("K") is None and market.slug.endswith(str(d0["end"] - 3600)):
+                        d0["K"] = market.K
+                        save_paper(st)
+                if recheck_trades(st, market.K, market.slug):
+                    save_paper(st)
             if pd and now >= pd["end"] + 3:                 # mbyll tregtimin e simuluar te ores se kaluar
                 try:
                     if (market.K_src == "meta" and pd.get("K_src") == "meta"
                             and market.slug.endswith(str(pd["end"]))):
                         settle_exact(st, market.K)          # rezultati i sakte (K i ores se re)
                         save_paper(st)
-                    elif now >= pd["end"] + 600 or pd.get("K_src") != "meta":
+                    elif now >= pd["end"] + (600 if WAIT_META else max(0, SIGNAL_MIN * 60 - 10)) or pd.get("K_src") != "meta":
                         fp = final_price(pd["end"], ticks)  # perafrim nese K i ri nuk del
                         if fp is not None:
                             settle_paper(st, fp)
                             save_paper(st)
                 except Exception as e:
                     print(f"[settle] {type(e).__name__}: {e}")
-            dp = st.get("dir_pending")
-            if dp and now >= dp["end"] + 3 and market.K_src == "meta" and market.slug.endswith(str(dp["end"])):
-                st.setdefault("dirs", []).append(
-                    {"end": dp["end"], "side": dp["side"], "won": (market.K >= dp["K"]) == (dp["side"] == "UP")})
-                st["dirs"] = st["dirs"][-500:]
-                st["dir_pending"] = None
+            for dp in list(st.get("dirq", [])):
+                if (dp.get("K") is not None and now >= dp["end"] + 3 and market.K_src == "meta"
+                        and market.slug.endswith(str(dp["end"]))):
+                    st.setdefault("dirs", []).append(
+                        {"end": dp["end"], "side": dp["side"], "won": (market.K >= dp["K"]) == (dp["side"] == "UP")})
+                    st["dirs"] = st["dirs"][-500:]
+                    st["dirq"].remove(dp)
+                    save_paper(st)
+                elif now >= dp["end"] + 900:
+                    st["dirq"].remove(dp)                   # K i ri nuk doli - hidhe
+            wait_meta = WAIT_META and market.K_src != "meta" and now - ws < (SIGNAL_MIN + 5) * 60   # prit deri 5 min per K nga Polymarket
+            conf_now = max(p, 1.0 - p)
+            el = now - ws
+            safe_mode = SAFE_CONF < 1.0
+            early = (not safe_mode and el < SIGNAL_MIN * 60 and el >= EARLY_FROM * 60 and conf_now >= EARLY_CONF)
+            safe_hit = safe_mode and EARLY_FROM * 60 <= el <= SAFE_UNTIL * 60 and conf_now >= SAFE_CONF
+            if safe_mode and st["last_sent"] != market.slug and el > SAFE_UNTIL * 60:
+                st["last_sent"] = market.slug               # ora kaloi pa sinjal te sigurt
+                if NOTE_NONE and m_left >= 5:
+                    telegram(f"⏸ BTC Up/Down 1h — nuk pati sinjal të sigurt këtë orë "
+                             f"(modeli nuk arriti {SAFE_CONF * 100:.0f}% deri në minutën {SAFE_UNTIL:.0f}). "
+                             + dir_stats(st))
                 save_paper(st)
-            elif dp and now >= dp["end"] + 900:
-                st["dir_pending"] = None                    # K i ri nuk doli - hidhe
-            wait_meta = market.K_src != "meta" and now - ws < (SIGNAL_MIN + 5) * 60   # prit deri 5 min per K nga Polymarket
-            if st["last_sent"] != market.slug and now - ws >= SIGNAL_MIN * 60 and m_left >= 10 and not wait_meta:
+            if (st["last_sent"] != market.slug and m_left >= 10 and not wait_meta
+                    and ((not safe_mode and (el >= SIGNAL_MIN * 60 or early)) or safe_hit)):
                 pk = pick_side(p, ua, da)
                 if pk:
                     has_view = strength(pk[0], pk[2], pk[3]) != "pa avantazh"
@@ -905,10 +963,12 @@ def run():
                         st, market.slug, end, pk[1], pk[3], pk[0], market.K, market.K_src, adj,
                         strong=has_view and pk[0] >= EDGE_MIN)
                     if telegram(hourly_text(now, S, market.K, market.K_src, m_left, pk, st, placed, adj,
-                                            basis_live=bool(live), p_up=p, up_ask=ua, dn_ask=da)):
+                                            basis_live=bool(live), p_up=p, up_ask=ua, dn_ask=da,
+                                            early=early or safe_hit, minute_now=(now - ws) / 60.0, safe=safe_hit)):
                         st["last_sent"] = market.slug
-                        if market.K_src == "meta":              # kujto drejtimin per ta vleresuar ne fund te ores
-                            st["dir_pending"] = {"end": end, "K": market.K, "side": "UP" if p >= 0.5 else "DOWN"}
+                        # kujto drejtimin per ta vleresuar ne fund te ores (K meta vendoset kur del nga Polymarket)
+                        st.setdefault("dirq", []).append({"end": end, "K": market.K if market.K_src == "meta" else None,
+                                                          "side": "UP" if p >= 0.5 else "DOWN"})
                         st["unreported"] = []
                         save_paper(st)
                         git_sync("log")
