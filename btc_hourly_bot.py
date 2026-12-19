@@ -45,11 +45,11 @@ ASK_MIN, ASK_MAX = 0.15, 0.90                             # mos blej shume te li
 MIN_LEFT, MAX_LEFT = 3.0, 50.0                            # minuta te mbetura per sinjal
 SIGMA_FLOOR = 0.00004       # vlere minimale e paqendrueshmerise per minute (relative)
 EARLY_FROM = float(os.environ.get("EARLY_FROM", "1"))    # minuta e hershme kur lejohet sinjali nese modeli eshte i sigurt
-EARLY_CONF = float(os.environ.get("EARLY_CONF", "0.70")) # sigurija minimale e modelit per sinjal te hershem (>=1 = fikur)
-SAFE_CONF = float(os.environ.get("SAFE_CONF", "0.80"))   # modaliteti "i sigurt": dergo vetem kur modeli >= kete (>=1 = fikur, sjellja e vjeter)
+EARLY_CONF = float(os.environ.get("EARLY_CONF", "0.80")) # sigurija minimale e modelit per sinjal te hershem (>=1 = fikur)
+SAFE_CONF = float(os.environ.get("SAFE_CONF", "2"))   # modaliteti "i sigurt": dergo vetem kur modeli >= kete (>=1 = fikur, sjellja e vjeter)
 SAFE_UNTIL = float(os.environ.get("SAFE_UNTIL", "5"))   # deri ne cilen minute kerkon sinjal te sigurt
-NOTE_NONE = os.environ.get("NOTE_NONE", "0") == "1"      # dergo nje rresht kur ora kalon pa sinjal te sigurt
-WAIT_META = os.environ.get("WAIT_META", "0") == "1"      # 1 = prit Price To Beat nga Polymarket para mesazhit (vonon ~1-6 min)
+NOTE_NONE = os.environ.get("NOTE_NONE", "1") == "1"      # dergo nje rresht kur ora kalon pa sinjal te sigurt
+WAIT_META = os.environ.get("WAIT_META", "1") == "1"      # 1 = prit Price To Beat nga Polymarket para mesazhit (vonon ~1-6 min)
 SIGNAL_MIN = float(os.environ.get("SIGNAL_MIN", "5"))    # minuta e ores kur dergohet mesazhi
 STAKE = float(os.environ.get("STAKE", "5"))               # $ virtuale per ore (simulim)
 START_BAL = float(os.environ.get("START_BAL", "100"))     # bilanci fillestar virtual
@@ -825,6 +825,7 @@ def run():
         feed = ChainFeed()
         feed.start()
     live_samples, last_live_ts = deque(maxlen=200), None
+    max_conf = {}
     telegram("🤖 <b>BTC Up/Down 1h</b> boti filloi (vetem sinjale + simulim, pa para).\n" + selfcheck(client, feed)
              + (f"\nSinjal vetem kur modeli eshte >= {SAFE_CONF*100:.0f}% i sigurt (minuta 1-{SAFE_UNTIL:.0f}); "
                f"nese s'arrihet, ora kalon pa sinjal. " if SAFE_CONF < 1.0 else
@@ -947,15 +948,23 @@ def run():
             safe_mode = SAFE_CONF < 1.0
             early = (not safe_mode and el < SIGNAL_MIN * 60 and el >= EARLY_FROM * 60 and conf_now >= EARLY_CONF)
             safe_hit = safe_mode and EARLY_FROM * 60 <= el <= SAFE_UNTIL * 60 and conf_now >= SAFE_CONF
+            if safe_mode and el <= SAFE_UNTIL * 60 + 10:
+                max_conf[market.slug] = max(max_conf.get(market.slug, 0.0), conf_now)
             if safe_mode and st["last_sent"] != market.slug and el > SAFE_UNTIL * 60:
                 st["last_sent"] = market.slug               # ora kaloi pa sinjal te sigurt
                 if NOTE_NONE and m_left >= 5:
-                    telegram(f"⏸ BTC Up/Down 1h — nuk pati sinjal të sigurt këtë orë "
-                             f"(modeli nuk arriti {SAFE_CONF * 100:.0f}% deri në minutën {SAFE_UNTIL:.0f}). "
-                             + dir_stats(st))
+                    try:
+                        from zoneinfo import ZoneInfo
+                        hm = datetime.fromtimestamp(ws, ZoneInfo(TZ_NAME)).strftime("%H:%M")
+                    except Exception:
+                        hm = datetime.fromtimestamp(ws, timezone.utc).strftime("%H:%M UTC")
+                    telegram(f"⏸ BTC Up/Down 1h — {hm}: pa sinjal të sigurt "
+                             f"(siguria maksimale në {SAFE_UNTIL:.0f} min: {max_conf.get(market.slug, 0) * 100:.0f}%, "
+                             f"duhej ≥{SAFE_CONF * 100:.0f}%). " + dir_stats(st))
                 save_paper(st)
-            if (st["last_sent"] != market.slug and m_left >= 10 and not wait_meta
-                    and ((not safe_mode and (el >= SIGNAL_MIN * 60 or early)) or safe_hit)):
+                git_sync("log")                              # ruaj regjistrin edhe kur s'ka pasur sinjal
+            if (st["last_sent"] != market.slug and m_left >= 10
+                    and ((not safe_mode and not wait_meta and el >= SIGNAL_MIN * 60) or early or safe_hit)):
                 pk = pick_side(p, ua, da)
                 if pk:
                     has_view = strength(pk[0], pk[2], pk[3]) != "pa avantazh"
