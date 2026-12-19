@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Polymarket Wallet Tracker - monitoron aktivitetin PUBLIK te nje adrese dhe dergon njoftim ne Telegram.
+
+* Vetem monitorim + regjistrim. Asnje tregtim automatik, asnje celes privat, asnje API key.
+* Burimi: Polymarket Data API publike (GET /activity?user=0x...), pa autentikim.
+* Pa paketa shtese (vetem stdlib).
+
+Mjedisi:  WALLET (adresa 0x...), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (sekrete),
+          POLL_SEC=30, RUN_MINUTES=0 (0 = pa fund), MIN_USD=0, MAX_ALERTS=8, GIT_SYNC=0/1, TZ_NAME.
+Perdorim:  python wallet_tracker.py          (cikli)
+           python wallet_tracker.py stats    (vetem statistikat historike, shtypen ne ekran)
+"""
+import csv
+import html
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import OrderedDict, defaultdict
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WALLET = os.environ.get("WALLET", "").strip().lower()
+API = os.environ.get("DATA_API", "https://data-api.polymarket.com")
+CLOB = os.environ.get("CLOB_API", "https://clob.polymarket.com")
+POLL_SEC = float(os.environ.get("POLL_SEC", "30"))
+MIN_USD = float(os.environ.get("MIN_USD", "0"))
+MAX_ALERTS = int(os.environ.get("MAX_ALERTS", "8"))
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Belgrade")
+STATE_FILE = os.environ.get("WALLET_STATE", os.path.join(HERE, "wallet_state.json"))
+LOG_FILE = os.environ.get("WALLET_LOG", os.path.join(HERE, "wallet_log.csv"))
+STATS_EVERY_H = float(os.environ.get("STATS_EVERY_H", "24"))
+TYPES = "TRADE,REDEEM,SPLIT,MERGE"
+LOG_COLS = ["utc", "ts", "type", "side", "outcome", "price", "size", "usdc", "title", "slug", "conditionId", "txHash"]
+ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
+
+
+# ------------------------------------------------------------------ rrjeti
+def http_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "wallet-tracker/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def telegram(text):
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("[Telegram] mungojne sekretet - mesazhi nuk u dergua:\n" + text)
+        return False
+    data = urllib.parse.urlencode({"chat_id": chat, "text": text, "parse_mode": "HTML",
+                                   "disable_web_page_preview": "true"}).encode()
+    try:
+        urllib.request.urlopen(
+            urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=10).read()
+        return True
+    except Exception as e:
+        print(f"[Telegram] deshtoi: {getattr(e, 'code', type(e).__name__)}")   # kurre mos shfaq URL-ne (permban token-in)
+        return False
+
+
+def fetch_activity(wallet, limit=100, offset=0, types=TYPES, sort="DESC", start=None):
+    q = {"user": wallet, "limit": limit, "offset": offset, "type": types, "sortBy": "TIMESTAMP", "sortDirection": sort}
+    if start is not None:
+        q["start"] = start
+    d = http_json(f"{API}/activity?" + urllib.parse.urlencode(q))
+    return d if isinstance(d, list) else []
+
+
+def fetch_history(wallet, max_pages=11):
+    """Historiku (deri ~5500 rreshta: API lejon offset <= 5000)."""
+    out = []
+    for i in range(max_pages):
+        page = fetch_activity(wallet, limit=500, offset=i * 500, start=1)
+        out += page
+        if len(page) < 500:
+            break
+    return out
+
+
+def current_price(asset, side):
+    """Cmimi aktual i tregut per kete token: ask nese ata bleu, bid nese shiti. None nese s'arrihet."""
+    if not asset:
+        return None
+    try:
+        book = http_json(f"{CLOB}/book?token_id={urllib.parse.quote(str(asset))}", timeout=5)
+        if side == "BUY":
+            asks = [float(x["price"]) for x in book.get("asks", [])]
+            return min(asks) if asks else None
+        bids = [float(x["price"]) for x in book.get("bids", [])]
+        return max(bids) if bids else None
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ ndihmese
+def short(w):
+    return f"{w[:6]}…{w[-4:]}"
+
+
+def fnum(x, default=0.0):
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def row_id(r):
+    return "|".join(str(r.get(k, "")) for k in ("transactionHash", "asset", "side", "type", "timestamp", "size"))
+
+
+def fmt_time(ts):
+    dt = datetime.fromtimestamp(ts, timezone.utc)
+    s = dt.strftime("%H:%M:%S UTC")
+    try:
+        from zoneinfo import ZoneInfo
+        s += f" ({datetime.fromtimestamp(ts, ZoneInfo(TZ_NAME)).strftime('%H:%M')} {TZ_NAME.split('/')[-1]})"
+    except Exception:
+        pass
+    return s
+
+
+def category(title):
+    t = (title or "").lower()
+    if "up or down" in t and ("bitcoin" in t or "btc" in t):
+        return "BTC Up/Down"
+    if "up or down" in t:
+        return "Crypto Up/Down (tjera)"
+    return "Tjeter"
+
+
+# ------------------------------------------------------------------ statistikat historike
+def compute_stats(rows, now=None):
+    """Statistika nga aktiviteti publik. Tregu 'i mbyllur' = ka REDEEM. Humbesit shpesh s'bejne redeem,
+    ndaj kapitali ne tregje te vjetra pa mbyllje raportohet ne menyre te veçante."""
+    now = now or time.time()
+    mk = defaultdict(lambda: dict(buy=0.0, sell=0.0, redeem=0.0, has_redeem=False, last=0, title="", n_buy=0))
+    n_trades = 0
+    buy_prices, buy_sizes = [], []
+    for r in rows:
+        typ, side = r.get("type"), r.get("side")
+        cid = r.get("conditionId") or r.get("slug") or r.get("title")
+        m = mk[cid]
+        m["title"] = r.get("title") or m["title"]
+        m["last"] = max(m["last"], int(fnum(r.get("timestamp"))))
+        usd = fnum(r.get("usdcSize"))
+        if typ == "TRADE":
+            n_trades += 1
+            if side == "BUY":
+                m["buy"] += usd
+                m["n_buy"] += 1
+                buy_prices.append(fnum(r.get("price")))
+                buy_sizes.append(usd)
+            elif side == "SELL":
+                m["sell"] += usd
+        elif typ == "REDEEM":
+            m["redeem"] += usd
+            m["has_redeem"] = True
+        elif typ == "MERGE":
+            m["sell"] += usd
+    closed = {c: m for c, m in mk.items() if m["has_redeem"]}
+    stale = {c: m for c, m in mk.items() if not m["has_redeem"] and m["buy"] > 0 and now - m["last"] > 48 * 3600
+             and m["sell"] < 0.95 * m["buy"]}
+    wins = sum(1 for m in closed.values() if m["sell"] + m["redeem"] - m["buy"] > 0)
+    net = sum(m["sell"] + m["redeem"] - m["buy"] for m in closed.values())
+    cost = sum(m["buy"] for m in closed.values())
+    stale_cap = sum(m["buy"] - m["sell"] for m in stale.values())
+    cats = defaultdict(lambda: [0, 0, 0.0, 0.0])          # mbyllur, fitore, pnl, kosto
+    for m in closed.values():
+        c = cats[category(m["title"])]
+        pnl = m["sell"] + m["redeem"] - m["buy"]
+        c[0] += 1; c[1] += pnl > 0; c[2] += pnl; c[3] += m["buy"]
+    ts = [int(fnum(r.get("timestamp"))) for r in rows if r.get("timestamp")]
+    return dict(rows=len(rows), trades=n_trades, markets=len(mk), closed=len(closed), wins=wins,
+                win_rate=(wins / len(closed) if closed else None), net=net, cost=cost,
+                roi=(net / cost if cost else None), stale_n=len(stale), stale_cap=stale_cap,
+                pessimistic=net - max(stale_cap, 0.0),
+                avg_buy_price=(sum(buy_prices) / len(buy_prices) if buy_prices else None),
+                avg_buy_usd=(sum(buy_sizes) / len(buy_sizes) if buy_sizes else None),
+                first=min(ts) if ts else None, last=max(ts) if ts else None, cats=dict(cats))
+
+
+def stats_text(w, s):
+    if not s["rows"]:
+        return f"📊 Wallet <code>{short(w)}</code>: asnjë aktivitet i gjetur."
+    days = max((s["last"] - s["first"]) / 86400, 1) if s["first"] else 0
+    lines = [f"📊 <b>Analiza e wallet-it</b> <code>{short(w)}</code>",
+             f"Periudha: {days:.0f} ditë | {s['trades']} tregti | {s['markets']} tregje | {s['closed']} të mbyllura"]
+    if s["avg_buy_price"] is not None:
+        lines.append(f"Blerja mesatare: çmim {s['avg_buy_price']:.2f}, ${s['avg_buy_usd']:,.0f} për blerje")
+    if s["closed"]:
+        lines.append(f"Win rate (tregje të mbyllura): {s['wins']}/{s['closed']} = {s['win_rate'] * 100:.0f}%")
+        lines.append(f"PnL i mbyllur: <b>{s['net']:+,.0f}$</b> | ROI {s['roi'] * 100:+.1f}% (kosto ${s['cost']:,.0f})")
+    if s["stale_n"]:
+        lines.append(f"⚠️ {s['stale_n']} tregje të vjetra pa mbyllje (kapital ${s['stale_cap']:,.0f}). "
+                     f"Nëse humbën, PnL real është rreth <b>{s['pessimistic']:+,.0f}$</b>.")
+    for name, (n, w_, pnl, cost) in sorted(s["cats"].items(), key=lambda kv: -kv[1][0])[:4]:
+        lines.append(f"• {name}: {n} tregje, {w_}/{n} fitore, PnL {pnl:+,.0f}$ (ROI {(pnl / cost * 100 if cost else 0):+.0f}%)")
+    lines.append("<i>Win rate i lartë ≠ fitim. Provo PnL/ROI. Mostër e kufizuar; e kaluara nuk garanton të ardhmen. "
+                 "Burimi: aktiviteti publik (maks. ~5500 rreshta).</i>")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ sinjalet
+def group_rows(rows):
+    """Bashko fill-et e shumta te nje urdhri (e njejta tregu/ana/outcome/lloji) ne nje njoftim."""
+    g = OrderedDict()
+    for r in sorted(rows, key=lambda r: int(fnum(r.get("timestamp")))):
+        k = (r.get("conditionId") or r.get("slug"), r.get("type"), r.get("side"), r.get("outcome"))
+        e = g.setdefault(k, dict(rows=[], usd=0.0, size=0.0))
+        e["rows"].append(r)
+        e["usd"] += fnum(r.get("usdcSize"))
+        e["size"] += fnum(r.get("size"))
+    return list(g.values())
+
+
+def alert_text(e, wallet, now=None, now_price=None):
+    now = now or time.time()
+    r0, r1 = e["rows"][0], e["rows"][-1]
+    typ, side = r0.get("type"), r0.get("side")
+    price = e["usd"] / e["size"] if e["size"] > 0 else fnum(r0.get("price"))
+    ts = int(fnum(r0.get("timestamp")))
+    L = ["🔔 <b>POLYMARKET WALLET ALERT</b>", "Aktivitet i ri",
+         f"Market: {html.escape(str(r0.get('title') or r0.get('slug') or '?'))}"]
+    if typ == "TRADE":
+        L.append(f"Veprimi: <b>{side}</b> | Outcome: <b>{html.escape(str(r0.get('outcome') or '?'))}</b>")
+        L.append(f"Çmimi: {price:.2f} | Vlera: ${e['usd']:,.0f}" + (f" ({len(e['rows'])} fill)" if len(e["rows"]) > 1 else ""))
+    elif typ == "REDEEM":
+        L.append(f"Veprimi: REDEEM (mbyllje) | Outcome: {html.escape(str(r0.get('outcome') or '?'))}")
+        L.append(f"Pagesa: ${e['usd']:,.2f}" + (" (humbje: 0$)" if e["usd"] == 0 else ""))
+    else:
+        L.append(f"Veprimi: {typ} | Vlera: ${e['usd']:,.0f}")
+    L.append(f"Wallet: <code>{short(wallet)}</code>")
+    L.append(f"Koha: {fmt_time(ts)} | vonesa {max(0, now - ts):.0f}s")
+    if typ == "TRADE" and now_price is not None:
+        if side == "BUY":
+            L.append(f"Tani (ask): {now_price:.2f} ({(now_price - price) * 100:+.0f}¢ kundrejt çmimit të tyre)")
+        else:
+            L.append(f"Tani (bid): {now_price:.2f}")
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------------ gjendja + regjistri
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+        if st.get("wallet") == WALLET:
+            return st
+    except (OSError, ValueError):
+        pass
+    return {"wallet": WALLET, "init": False, "seen": [], "last_stats": 0}
+
+
+def save_state(st):
+    st["seen"] = st["seen"][-4000:]
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def log_rows(rows):
+    new = not os.path.exists(LOG_FILE)
+    with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(LOG_COLS)
+        for r in sorted(rows, key=lambda r: int(fnum(r.get("timestamp")))):
+            ts = int(fnum(r.get("timestamp")))
+            w.writerow([datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), ts, r.get("type", ""),
+                        r.get("side", ""), r.get("outcome", ""), r.get("price", ""), r.get("size", ""),
+                        r.get("usdcSize", ""), r.get("title", ""), r.get("slug", ""), r.get("conditionId", ""),
+                        r.get("transactionHash", "")])
+
+
+def git_sync(msg="wallet log"):
+    if os.environ.get("GIT_SYNC") != "1":
+        return
+    try:
+        for f in (LOG_FILE, STATE_FILE):
+            if os.path.exists(f):
+                subprocess.run(["git", "add", f], cwd=HERE, timeout=30, check=False)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=HERE, timeout=30).returncode != 0:
+            subprocess.run(["git", "commit", "-q", "-m", msg], cwd=HERE, timeout=30, check=True)
+            subprocess.run(["git", "pull", "--rebase", "-q"], cwd=HERE, timeout=60, check=False)
+            subprocess.run(["git", "push", "-q"], cwd=HERE, timeout=60, check=True)
+    except Exception as e:
+        print(f"[git] {type(e).__name__}")
+
+
+def new_rows(seen_set):
+    """Rreshtat e rinj; ne rast shpërthimi (faqja e plote e re) kerko edhe faqet pas."""
+    out = []
+    for page in range(5):
+        rows = fetch_activity(WALLET, limit=100, offset=page * 100)
+        fresh = [r for r in rows if row_id(r) not in seen_set]
+        out += fresh
+        if len(fresh) < len(rows) or len(rows) < 100:
+            break
+    return out
+
+
+# ------------------------------------------------------------------ cikli
+def run():
+    if not ADDR_RE.match(WALLET):
+        sys.exit("WALLET mungon ose nuk eshte adrese e vlefshme 0x… (40 karaktere hex)")
+    started = time.time()
+    run_for = float(os.environ.get("RUN_MINUTES", "0")) * 60
+    st = load_state()
+    seen = set(st["seen"])
+    fails, warned, last_sync, dirty = 0, False, 0.0, False
+    if not st["init"]:
+        try:
+            hist = fetch_history(WALLET)
+        except Exception as e:
+            sys.exit(f"Nuk u lexua historiku ({type(e).__name__}). Provo perseri.")
+        st["seen"] = [row_id(r) for r in hist]
+        seen = set(st["seen"])
+        st["init"], st["last_stats"] = True, time.time()
+        log_rows(hist)
+        telegram(f"🤖 <b>Wallet Tracker</b> filloi për <code>{short(WALLET)}</code> (vetëm monitorim, pa tregtim).\n"
+                 + stats_text(WALLET, compute_stats(hist)))
+        save_state(st)
+        git_sync("wallet init")
+    while True:
+        try:
+            fresh = new_rows(seen)
+            fails, warned = 0, False
+            fresh = [r for r in fresh if row_id(r) not in seen]
+            if fresh:
+                for r in fresh:
+                    seen.add(row_id(r))
+                    st["seen"].append(row_id(r))
+                log_rows(fresh)
+                dirty = True
+                groups = [g for g in group_rows(fresh) if g["usd"] >= MIN_USD or g["rows"][0].get("type") == "REDEEM"]
+                now = time.time()
+                for g in groups[:MAX_ALERTS]:
+                    r0 = g["rows"][0]
+                    telegram(alert_text(g, WALLET, now, current_price(r0.get("asset"), r0.get("side"))
+                                        if r0.get("type") == "TRADE" else None))
+                if len(groups) > MAX_ALERTS:
+                    telegram(f"… dhe {len(groups) - MAX_ALERTS} veprime të tjera (shiko wallet_log.csv).")
+                save_state(st)
+            if STATS_EVERY_H > 0 and time.time() - st["last_stats"] > STATS_EVERY_H * 3600:
+                st["last_stats"] = time.time()
+                try:
+                    telegram(stats_text(WALLET, compute_stats(fetch_history(WALLET))))
+                except Exception as e:
+                    print(f"[stats] {type(e).__name__}")
+                save_state(st)
+        except Exception as e:
+            fails += 1
+            print(f"[poll] gabim {type(e).__name__} ({fails})")
+            if fails >= 10 and not warned:
+                warned = True
+                telegram(f"⚠️ Wallet Tracker: API nuk përgjigjet ({type(e).__name__}) prej {fails} provash.")
+        if dirty and time.time() - last_sync > 120:
+            git_sync()
+            last_sync, dirty = time.time(), False
+        if run_for and time.time() - started > run_for:
+            git_sync()
+            print("RUN_MINUTES mbaroi - po ndalem.")
+            return
+        time.sleep(min(POLL_SEC * (1 + min(fails, 6)), 300))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "stats":
+        if not ADDR_RE.match(WALLET):
+            sys.exit("Vendos WALLET=0x…")
+        print(re.sub(r"<[^>]+>", "", stats_text(WALLET, compute_stats(fetch_history(WALLET)))))
+    else:
+        run()
