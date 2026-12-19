@@ -1,0 +1,52 @@
+name: Wallet tracker
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: wallet-tracker
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Mbaj kohen e fillimit
+        run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Konfigurimi i git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Run tracker
+        run: python wallet_tracker.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WALLET: "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3"
+          RUN_MINUTES: "335"
+          POLL_SEC: "30"
+          TZ_NAME: "Europe/Belgrade"
+          GIT_SYNC: "1"
+      - name: Ruaj regjistrin
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in wallet_log.csv wallet_state.json; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          git diff --cached --quiet || (git commit -m "wallet log" && git pull --rebase -q && git push)
+      - name: Nis ekzekutimin pasardhes
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ $(( $(date +%s) - STARTED )) -gt 1200 ]; then
+            gh workflow run wallet.yml
+          fi
