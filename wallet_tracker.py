@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict, defaultdict
@@ -42,9 +43,17 @@ ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 
 # ------------------------------------------------------------------ rrjeti
 def http_json(url, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": "wallet-tracker/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; wallet-tracker/1.0)",
+                                               "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(300).decode("utf-8", "replace").replace("\n", " ")
+        except Exception:
+            body = ""
+        raise RuntimeError(f"HTTP {e.code}: {body}") from None
 
 
 def telegram(text):
@@ -63,12 +72,28 @@ def telegram(text):
         return False
 
 
+_variant = [0]
+
+
 def fetch_activity(wallet, limit=100, offset=0, types=TYPES, sort="DESC", start=None):
-    q = {"user": wallet, "limit": limit, "offset": offset, "type": types, "sortBy": "TIMESTAMP", "sortDirection": sort}
+    """Provon disa forma te kerkeses (nese API refuzon parametrat e avancuar) dhe kujton ate qe punon."""
+    full = {"user": wallet, "limit": limit, "offset": offset, "type": types, "sortBy": "TIMESTAMP", "sortDirection": sort}
     if start is not None:
-        q["start"] = start
-    d = http_json(f"{API}/activity?" + urllib.parse.urlencode(q))
-    return d if isinstance(d, list) else []
+        full["start"] = start
+    variants = [full,
+                {"user": wallet, "limit": limit, "offset": offset, "type": types},
+                {"user": wallet, "limit": limit, "offset": offset}]
+    last = None
+    for i in [_variant[0]] + [j for j in range(len(variants)) if j != _variant[0]]:
+        try:
+            d = http_json(f"{API}/activity?" + urllib.parse.urlencode(variants[i]))
+            _variant[0] = i
+            return d if isinstance(d, list) else []
+        except RuntimeError as e:
+            last = e
+            if not str(e).startswith("HTTP 4"):
+                raise
+    raise last
 
 
 def fetch_history(wallet, max_pages=11):
@@ -319,7 +344,9 @@ def run():
         try:
             hist = fetch_history(WALLET)
         except Exception as e:
-            sys.exit(f"Nuk u lexua historiku ({type(e).__name__}). Provo perseri.")
+            msg = f"{type(e).__name__}: {e}"[:300]
+            telegram(f"⚠️ Wallet Tracker: nuk u lexua historiku ({html.escape(msg)}).")
+            sys.exit(f"Nuk u lexua historiku ({msg}).")
         st["seen"] = [row_id(r) for r in hist]
         seen = set(st["seen"])
         st["init"], st["last_stats"] = True, time.time()
@@ -357,10 +384,10 @@ def run():
                 save_state(st)
         except Exception as e:
             fails += 1
-            print(f"[poll] gabim {type(e).__name__} ({fails})")
+            print(f"[poll] gabim {type(e).__name__}: {str(e)[:200]} ({fails})")
             if fails >= 10 and not warned:
                 warned = True
-                telegram(f"⚠️ Wallet Tracker: API nuk përgjigjet ({type(e).__name__}) prej {fails} provash.")
+                telegram(f"⚠️ Wallet Tracker: API nuk përgjigjet ({html.escape(str(e)[:120])}) prej {fails} provash.")
         if dirty and time.time() - last_sync > 120:
             git_sync()
             last_sync, dirty = time.time(), False
