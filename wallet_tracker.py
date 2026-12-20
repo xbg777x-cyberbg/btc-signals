@@ -36,6 +36,7 @@ TZ_NAME = os.environ.get("TZ_NAME", "Europe/Belgrade")
 STATE_FILE = os.environ.get("WALLET_STATE", os.path.join(HERE, "wallet_state.json"))
 LOG_FILE = os.environ.get("WALLET_LOG", os.path.join(HERE, "wallet_log.csv"))
 STATS_EVERY_H = float(os.environ.get("STATS_EVERY_H", "24"))
+ALERT_ONLY = os.environ.get("ALERT_ONLY", "BUY").strip().upper()   # BUY | BUY,SELL | BUY,SELL,REDEEM | ALL
 TYPES = "TRADE,REDEEM,SPLIT,MERGE"
 LOG_COLS = ["utc", "ts", "type", "side", "outcome", "price", "size", "usdc", "title", "slug", "conditionId", "txHash"]
 ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
@@ -344,6 +345,15 @@ def git_sync(msg="wallet log"):
         print(f"[git] {type(e).__name__}")
 
 
+def wanted(g):
+    """Cilat veprime dergohen ne Telegram (ALERT_ONLY=BUY: vetem blerje; ALL: gjithcka). Te gjitha ruhen ne CSV."""
+    if ALERT_ONLY == "ALL":
+        return True
+    r0 = g["rows"][0]
+    kind = "REDEEM" if r0.get("type") == "REDEEM" else (r0.get("side") if r0.get("type") == "TRADE" else r0.get("type"))
+    return kind in ALERT_ONLY.split(",")
+
+
 def new_rows(seen_set):
     """Rreshtat e rinj; ne rast shpërthimi (faqja e plote e re) kerko edhe faqet pas."""
     out, cur = [], None
@@ -391,7 +401,7 @@ def run():
                     st["seen"].append(row_id(r))
                 log_rows(fresh)
                 dirty = True
-                groups = [g for g in group_rows(fresh) if g["usd"] >= MIN_USD or g["rows"][0].get("type") == "REDEEM"]
+                groups = [g for g in group_rows(fresh) if wanted(g) and g["usd"] >= MIN_USD]
                 now = time.time()
                 for g in groups[:MAX_ALERTS]:
                     r0 = g["rows"][0]
