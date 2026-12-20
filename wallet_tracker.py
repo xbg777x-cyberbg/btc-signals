@@ -2,7 +2,7 @@
 """Polymarket Wallet Tracker - monitoron aktivitetin PUBLIK te nje adrese dhe dergon njoftim ne Telegram.
 
 * Vetem monitorim + regjistrim. Asnje tregtim automatik, asnje celes privat, asnje API key.
-* Burimi: Polymarket Data API publike (GET /activity?user=0x...), pa autentikim.
+* Burimi: Polymarket Data API publike (GET /v2/activity?user=0x...), pa autentikim.
 * Pa paketa shtese (vetem stdlib).
 
 Mjedisi:  WALLET (adresa 0x...), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (sekrete),
@@ -75,34 +75,59 @@ def telegram(text):
 _variant = [0]
 
 
-def fetch_activity(wallet, limit=100, offset=0, types=TYPES, sort="DESC", start=None):
-    """Provon disa forma te kerkeses (nese API refuzon parametrat e avancuar) dhe kujton ate qe punon."""
-    full = {"user": wallet, "limit": limit, "offset": offset, "type": types, "sortBy": "TIMESTAMP", "sortDirection": sort}
+_RENAME = {"condition_id": "conditionId", "usdc_size": "usdcSize", "transaction_hash": "transactionHash",
+           "token_id": "asset", "proxy_wallet": "proxyWallet", "outcome_index": "outcomeIndex", "event_slug": "eventSlug"}
+
+
+def norm_row(r):
+    """API v2 kthen snake_case; pjesa tjeter e kodit pret emrat e vjeter (camelCase)."""
+    if not isinstance(r, dict):
+        return {}
+    out = dict(r)
+    for a, b in _RENAME.items():
+        if a in out and b not in out:
+            out[b] = out[a]
+    return out
+
+
+def fetch_page(wallet, limit=100, cursor=None, types=TYPES, sort="DESC", start=None):
+    """Nje faqe nga Data API v2 (/v2/activity, paginim me cursor). Kthen (rreshtat, cursor_tjeter).
+    Provon edhe forme me te thjeshte nese API refuzon ndonje parameter (HTTP 4xx) dhe kujton ate qe punon."""
+    full = {"user": wallet, "limit": limit, "type": types, "sort_direction": sort}
     if start is not None:
         full["start"] = start
-    variants = [full,
-                {"user": wallet, "limit": limit, "offset": offset, "type": types},
-                {"user": wallet, "limit": limit, "offset": offset}]
+    variants = [full, {"user": wallet, "limit": limit, "type": types}, {"user": wallet, "limit": limit}]
     last = None
     for i in [_variant[0]] + [j for j in range(len(variants)) if j != _variant[0]]:
+        q = dict(variants[i])
+        if cursor:
+            q["cursor"] = cursor
         try:
-            d = http_json(f"{API}/activity?" + urllib.parse.urlencode(variants[i]))
+            d = http_json(f"{API}/v2/activity?" + urllib.parse.urlencode(q))
             _variant[0] = i
-            return d if isinstance(d, list) else []
+            if isinstance(d, list):
+                return [norm_row(x) for x in d], None
+            rows = [norm_row(x) for x in (d.get("data") or [])] if isinstance(d, dict) else []
+            pg = (d.get("pagination") or {}) if isinstance(d, dict) else {}
+            return rows, (pg.get("next_cursor") or None)
         except RuntimeError as e:
             last = e
-            if not str(e).startswith("HTTP 4"):
+            if not str(e).startswith("HTTP 4") or str(e).startswith("HTTP 429"):
                 raise
     raise last
 
 
-def fetch_history(wallet, max_pages=11):
-    """Historiku (deri ~5500 rreshta: API lejon offset <= 5000)."""
-    out = []
-    for i in range(max_pages):
-        page = fetch_activity(wallet, limit=500, offset=i * 500, start=1)
-        out += page
-        if len(page) < 500:
+def fetch_activity(wallet, limit=100, **kw):
+    return fetch_page(wallet, limit=limit, **kw)[0]
+
+
+def fetch_history(wallet, max_pages=6):
+    """Historiku i plote (deri 6 x 1000 rreshta) me cursor."""
+    out, cur = [], None
+    for _ in range(max_pages):
+        rows, cur = fetch_page(wallet, limit=1000, cursor=cur, start=1)
+        out += rows
+        if not cur or not rows:
             break
     return out
 
@@ -321,12 +346,12 @@ def git_sync(msg="wallet log"):
 
 def new_rows(seen_set):
     """Rreshtat e rinj; ne rast shpërthimi (faqja e plote e re) kerko edhe faqet pas."""
-    out = []
-    for page in range(5):
-        rows = fetch_activity(WALLET, limit=100, offset=page * 100)
+    out, cur = [], None
+    for _ in range(5):
+        rows, cur = fetch_page(WALLET, limit=100, cursor=cur)
         fresh = [r for r in rows if row_id(r) not in seen_set]
         out += fresh
-        if len(fresh) < len(rows) or len(rows) < 100:
+        if len(fresh) < len(rows) or len(rows) < 100 or not cur:
             break
     return out
 
