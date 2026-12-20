@@ -270,6 +270,34 @@ def group_rows(rows):
     return list(g.values())
 
 
+_WIN = re.compile(r"(\d{1,2}):(\d{2})\s*([AP]M)\s*-\s*(\d{1,2}):(\d{2})\s*([AP]M)", re.I)
+
+
+def _mins(h, m, ap):
+    return (int(h) % 12 + (12 if ap.upper() == "PM" else 0)) * 60 + int(m)
+
+
+def market_kind(title):
+    """Nga titulli nnxjerr afatin: '5 MIN', '15 MIN', '1 ORË', 'DITOR'... (None nese nuk njihet)."""
+    t = str(title or "")
+    m = _WIN.search(t)
+    if m:
+        d = (_mins(*m.group(4, 5, 6)) - _mins(*m.group(1, 2, 3))) % (24 * 60)
+        if 0 < d < 60:
+            return f"{d} MIN"
+        if d % 60 == 0 and d:
+            return f"{d // 60} ORË"
+    if re.search(r"up or down", t, re.I):
+        if re.search(r"\d{1,2}\s*[AP]M\s*ET", t, re.I):
+            return "1 ORË"
+        return "DITOR"
+    return None
+
+
+def money(x):
+    return f"${x:,.2f}" if x < 10 else f"${x:,.0f}"
+
+
 def alert_text(e, wallet, now=None, now_price=None):
     now = now or time.time()
     r0, r1 = e["rows"][0], e["rows"][-1]
@@ -278,9 +306,12 @@ def alert_text(e, wallet, now=None, now_price=None):
     ts = int(fnum(r0.get("timestamp")))
     L = ["🔔 <b>POLYMARKET WALLET ALERT</b>", "Aktivitet i ri",
          f"Market: {html.escape(str(r0.get('title') or r0.get('slug') or '?'))}"]
+    kind = market_kind(r0.get("title"))
+    if kind:
+        L.insert(1, f"⏱ <b>{kind}</b>")
     if typ == "TRADE":
         L.append(f"Veprimi: <b>{side}</b> | Outcome: <b>{html.escape(str(r0.get('outcome') or '?'))}</b>")
-        L.append(f"Çmimi: {price:.2f} | Vlera: ${e['usd']:,.0f}" + (f" ({len(e['rows'])} fill)" if len(e["rows"]) > 1 else ""))
+        L.append(f"Çmimi: {price:.2f} | Vlera: {money(e['usd'])}" + (f" ({len(e['rows'])} fill)" if len(e["rows"]) > 1 else ""))
     elif typ == "REDEEM":
         L.append(f"Veprimi: REDEEM (mbyllje) | Outcome: {html.escape(str(r0.get('outcome') or '?'))}")
         L.append(f"Pagesa: ${e['usd']:,.2f}" + (" (humbje: 0$)" if e["usd"] == 0 else ""))
