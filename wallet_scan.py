@@ -68,6 +68,7 @@ def analyse(rows, now):
 
 def run():
     now = int(time.time())
+    wt.telegram("🔎 Skaneri filloi. Do zgjasë rreth 10–30 minuta; rezultati vjen këtu.")
     seen, board = set(), []
     for per in dict.fromkeys([PERIOD, "week"]):                 # kandidatet: me fitim + me volum, 2 periudha
         for sb in ("PNL", "VOLUME"):
@@ -76,9 +77,12 @@ def run():
                     u = str(e.get("user_id") or "").lower()
                     if u not in seen:
                         seen.add(u); board.append(e)
-            except RuntimeError as ex:
+            except Exception as ex:
                 print(f"  leaderboard {per}/{sb}: {str(ex)[:80]}")
-    print(f"Kandidate: {len(board)} wallet-e unike")
+    print(f"Kandidate: {len(board)} wallet-e unike", flush=True)
+    if not board:
+        wt.telegram("⚠️ Skaneri: nuk u lexua leaderboard-i (shiko gabimin te Actions → Wallet scan).")
+        sys.exit("leaderboard bosh")
     res = []
     for i, e in enumerate(board):
         w = str(e.get("user_id") or "").lower()
@@ -86,8 +90,10 @@ def run():
             continue
         try:
             rows = history(w, now - DAYS * 86400)
-        except RuntimeError as ex:
+        except Exception as ex:
             print(f"  {w[:8]} gabim {str(ex)[:60]}"); continue
+        if i % 25 == 0:
+            print(f"  {i}/{len(board)}", flush=True)
         s = analyse(rows, now)
         s.update(w=w, name=e.get("user_name") or "", lb_pnl=e.get("pnl"))
         res.append(s)
@@ -116,4 +122,10 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    except SystemExit:
+        raise
+    except Exception as ex:
+        wt.telegram(f"⚠️ Skaneri dështoi: {html.escape(type(ex).__name__ + ': ' + str(ex)[:200])}")
+        raise
