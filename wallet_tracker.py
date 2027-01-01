@@ -26,7 +26,21 @@ from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WALLET = os.environ.get("WALLET", "").strip().lower()
+def parse_wallets(txt):
+    """'Emri=0x..., 0x...' -> [(adresa, emri)]; pranon presje, rreshta te rinj, pikepresje."""
+    out = []
+    for part in re.split(r"[,;\n]+", txt or ""):
+        part = part.strip()
+        if not part:
+            continue
+        label, _, addr = part.rpartition("=")
+        out.append((addr.strip().lower(), label.strip()))
+    return out
+
+
+WALLETS = parse_wallets(os.environ.get("WALLETS") or os.environ.get("WALLET", ""))
+WALLET = WALLETS[0][0] if WALLETS else ""
+LABELS = {a: n for a, n in WALLETS}
 API = os.environ.get("DATA_API", "https://data-api.polymarket.com")
 CLOB = os.environ.get("CLOB_API", "https://clob.polymarket.com")
 POLL_SEC = float(os.environ.get("POLL_SEC", "30"))
@@ -38,7 +52,7 @@ LOG_FILE = os.environ.get("WALLET_LOG", os.path.join(HERE, "wallet_log.csv"))
 STATS_EVERY_H = float(os.environ.get("STATS_EVERY_H", "24"))
 ALERT_ONLY = os.environ.get("ALERT_ONLY", "BUY").strip().upper()   # BUY | BUY,SELL | BUY,SELL,REDEEM | ALL
 TYPES = "TRADE,REDEEM,SPLIT,MERGE"
-LOG_COLS = ["utc", "ts", "type", "side", "outcome", "price", "size", "usdc", "title", "slug", "conditionId", "txHash"]
+LOG_COLS = ["utc", "ts", "type", "side", "outcome", "price", "size", "usdc", "title", "slug", "conditionId", "txHash", "wallet"]
 ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 
 
@@ -298,7 +312,7 @@ def money(x):
     return f"${x:,.2f}" if x < 10 else f"${x:,.0f}"
 
 
-def alert_text(e, wallet, now=None, now_price=None):
+def alert_text(e, wallet, now=None, now_price=None, label=None):
     now = now or time.time()
     r0, r1 = e["rows"][0], e["rows"][-1]
     typ, side = r0.get("type"), r0.get("side")
@@ -317,7 +331,8 @@ def alert_text(e, wallet, now=None, now_price=None):
         L.append(f"Pagesa: ${e['usd']:,.2f}" + (" (humbje: 0$)" if e["usd"] == 0 else ""))
     else:
         L.append(f"Veprimi: {typ} | Vlera: ${e['usd']:,.0f}")
-    L.append(f"Wallet: <code>{short(wallet)}</code>")
+    who = f"<b>{html.escape(label)}</b> " if label else ""
+    L.append(f"Wallet: {who}<code>{short(wallet)}</code>")
     L.append(f"Koha: {fmt_time(ts)} | vonesa {max(0, now - ts):.0f}s")
     if typ == "TRADE" and now_price is not None:
         if side == "BUY":
@@ -332,23 +347,41 @@ def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             st = json.load(f)
-        if st.get("wallet") == WALLET:
+        if "ws" in st:
             return st
+        if st.get("wallet") and st.get("init"):                      # migrim nga formati i vjeter (nje wallet)
+            return {"ws": {st["wallet"]: {"init": True, "seen": st.get("seen", []), "last_stats": st.get("last_stats", 0)}}}
     except (OSError, ValueError):
         pass
-    return {"wallet": WALLET, "init": False, "seen": [], "last_stats": 0}
+    return {"ws": {}}
 
 
 def save_state(st):
-    st["seen"] = st["seen"][-4000:]
+    for ws in st["ws"].values():
+        ws["seen"] = ws["seen"][-4000:]
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f)
     os.replace(tmp, STATE_FILE)
 
 
-def log_rows(rows):
+def _ensure_log_header():
+    """Nese regjistri ka header te vjeter (pa kolonen 'wallet'), e ndryshon vetem rreshtin e pare."""
+    try:
+        with open(LOG_FILE, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        if lines and lines[0] and lines[0].split(",") != LOG_COLS:
+            lines[0] = ",".join(LOG_COLS)
+            with open(LOG_FILE, "w", encoding="utf-8", newline="") as f:
+                f.write("\n".join(lines))
+    except OSError:
+        pass
+
+
+def log_rows(rows, wallet=""):
     new = not os.path.exists(LOG_FILE)
+    if not new:
+        _ensure_log_header()
     with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
@@ -358,7 +391,7 @@ def log_rows(rows):
             w.writerow([datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), ts, r.get("type", ""),
                         r.get("side", ""), r.get("outcome", ""), r.get("price", ""), r.get("size", ""),
                         r.get("usdcSize", ""), r.get("title", ""), r.get("slug", ""), r.get("conditionId", ""),
-                        r.get("transactionHash", "")])
+                        r.get("transactionHash", ""), wallet])
 
 
 def git_sync(msg="wallet log"):
@@ -385,11 +418,11 @@ def wanted(g):
     return kind in ALERT_ONLY.split(",")
 
 
-def new_rows(seen_set):
+def new_rows(wallet, seen_set):
     """Rreshtat e rinj; ne rast shpërthimi (faqja e plote e re) kerko edhe faqet pas."""
     out, cur = [], None
     for _ in range(5):
-        rows, cur = fetch_page(WALLET, limit=100, cursor=cur)
+        rows, cur = fetch_page(wallet, limit=100, cursor=cur)
         fresh = [r for r in rows if row_id(r) not in seen_set]
         out += fresh
         if len(fresh) < len(rows) or len(rows) < 100 or not cur:
@@ -398,62 +431,70 @@ def new_rows(seen_set):
 
 
 # ------------------------------------------------------------------ cikli
+def tag(w):
+    return LABELS.get(w) or short(w)
+
+
 def run():
-    if not ADDR_RE.match(WALLET):
-        sys.exit("WALLET mungon ose nuk eshte adrese e vlefshme 0x… (40 karaktere hex)")
+    bad = [a for a, _ in WALLETS if not ADDR_RE.match(a)]
+    if not WALLETS or bad:
+        sys.exit("WALLETS/WALLET mungon ose ka adrese te pavlefshme (duhet 0x + 40 karaktere hex): " + ", ".join(bad or ["(bosh)"]))
     started = time.time()
     run_for = float(os.environ.get("RUN_MINUTES", "0")) * 60
     st = load_state()
-    seen = set(st["seen"])
+    seen = {}
     fails, warned, last_sync, dirty = 0, False, 0.0, False
-    if not st["init"]:
-        try:
-            hist = fetch_history(WALLET)
-        except Exception as e:
-            msg = f"{type(e).__name__}: {e}"[:300]
-            telegram(f"⚠️ Wallet Tracker: nuk u lexua historiku ({html.escape(msg)}).")
-            sys.exit(f"Nuk u lexua historiku ({msg}).")
-        st["seen"] = [row_id(r) for r in hist]
-        seen = set(st["seen"])
-        st["init"], st["last_stats"] = True, time.time()
-        log_rows(hist)
-        telegram(f"🤖 <b>Wallet Tracker</b> filloi për <code>{short(WALLET)}</code> (vetëm monitorim, pa tregtim).\n"
-                 + stats_text(WALLET, compute_stats(hist)))
-        save_state(st)
-        git_sync("wallet init")
+    for wa, _ in WALLETS:
+        ws = st["ws"].setdefault(wa, {"init": False, "seen": [], "last_stats": 0})
+        if not ws["init"]:
+            try:
+                hist = fetch_history(wa)
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"[:300]
+                telegram(f"⚠️ Wallet Tracker: nuk u lexua historiku i {html.escape(tag(wa))} ({html.escape(msg)}).")
+                sys.exit(f"Nuk u lexua historiku ({msg}).")
+            ws["seen"] = [row_id(r) for r in hist]
+            ws["init"], ws["last_stats"] = True, time.time()
+            log_rows(hist, wa)
+            telegram(f"🤖 <b>Wallet Tracker</b> filloi për <b>{html.escape(tag(wa))}</b> <code>{short(wa)}</code> (vetëm monitorim, pa tregtim).\n"
+                     + stats_text(wa, compute_stats(hist)))
+            save_state(st)
+            git_sync("wallet init")
+        seen[wa] = set(ws["seen"])
     while True:
-        try:
-            fresh = new_rows(seen)
-            fails, warned = 0, False
-            fresh = [r for r in fresh if row_id(r) not in seen]
-            if fresh:
-                for r in fresh:
-                    seen.add(row_id(r))
-                    st["seen"].append(row_id(r))
-                log_rows(fresh)
-                dirty = True
-                groups = [g for g in group_rows(fresh) if wanted(g) and g["usd"] >= MIN_USD]
-                now = time.time()
-                for g in groups[:MAX_ALERTS]:
-                    r0 = g["rows"][0]
-                    telegram(alert_text(g, WALLET, now, current_price(r0.get("asset"), r0.get("side"))
-                                        if r0.get("type") == "TRADE" else None))
-                if len(groups) > MAX_ALERTS:
-                    telegram(f"… dhe {len(groups) - MAX_ALERTS} veprime të tjera (shiko wallet_log.csv).")
-                save_state(st)
-            if STATS_EVERY_H > 0 and time.time() - st["last_stats"] > STATS_EVERY_H * 3600:
-                st["last_stats"] = time.time()
-                try:
-                    telegram(stats_text(WALLET, compute_stats(fetch_history(WALLET))))
-                except Exception as e:
-                    print(f"[stats] {type(e).__name__}")
-                save_state(st)
-        except Exception as e:
-            fails += 1
-            print(f"[poll] gabim {type(e).__name__}: {str(e)[:200]} ({fails})")
-            if fails >= 10 and not warned:
-                warned = True
-                telegram(f"⚠️ Wallet Tracker: API nuk përgjigjet ({html.escape(str(e)[:120])}) prej {fails} provash.")
+        for wa, label in WALLETS:
+            ws = st["ws"][wa]
+            try:
+                fresh = [r for r in new_rows(wa, seen[wa]) if row_id(r) not in seen[wa]]
+                fails, warned = 0, False
+                if fresh:
+                    for r in fresh:
+                        seen[wa].add(row_id(r))
+                        ws["seen"].append(row_id(r))
+                    log_rows(fresh, wa)
+                    dirty = True
+                    groups = [g for g in group_rows(fresh) if wanted(g) and g["usd"] >= MIN_USD]
+                    now = time.time()
+                    for g in groups[:MAX_ALERTS]:
+                        r0 = g["rows"][0]
+                        telegram(alert_text(g, wa, now, current_price(r0.get("asset"), r0.get("side"))
+                                            if r0.get("type") == "TRADE" else None, label))
+                    if len(groups) > MAX_ALERTS:
+                        telegram(f"… dhe {len(groups) - MAX_ALERTS} veprime të tjera nga {html.escape(tag(wa))} (shiko wallet_log.csv).")
+                    save_state(st)
+                if STATS_EVERY_H > 0 and time.time() - ws["last_stats"] > STATS_EVERY_H * 3600:
+                    ws["last_stats"] = time.time()
+                    try:
+                        telegram(f"<b>{html.escape(tag(wa))}</b>\n" + stats_text(wa, compute_stats(fetch_history(wa))))
+                    except Exception as e:
+                        print(f"[stats] {type(e).__name__}")
+                    save_state(st)
+            except Exception as e:
+                fails += 1
+                print(f"[poll] gabim {type(e).__name__}: {str(e)[:200]} ({fails})")
+                if fails >= 10 and not warned:
+                    warned = True
+                    telegram(f"⚠️ Wallet Tracker: API nuk përgjigjet ({html.escape(str(e)[:120])}) prej {fails} provash.")
         if dirty and time.time() - last_sync > 120:
             git_sync()
             last_sync, dirty = time.time(), False
@@ -468,6 +509,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "stats":
         if not ADDR_RE.match(WALLET):
             sys.exit("Vendos WALLET=0x…")
-        print(re.sub(r"<[^>]+>", "", stats_text(WALLET, compute_stats(fetch_history(WALLET)))))
+        for wa, _ in WALLETS:
+            print(re.sub(r"<[^>]+>", "", stats_text(wa, compute_stats(fetch_history(wa)))))
     else:
         run()
