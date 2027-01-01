@@ -28,7 +28,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          WALLETS: "W1=0xf669ef1bdc2fb38202b236389df9f51f373c169d, W2=0xec8f31976d2a3260a42944cd5498c577162f8df8, W3=0x764fd57b0b885cbeada5a119cdf0a113ee4ec347"
+          WALLETS: "W1=0xf669ef1bdc2fb38202b236389df9f51f373c169d, W2=0xec8f31976d2a3260a42944cd5498c577162f8df8"
           RUN_MINUTES: "335"
           POLL_SEC: "30"
           TZ_NAME: "Europe/Belgrade"
