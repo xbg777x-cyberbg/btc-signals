@@ -180,6 +180,7 @@ def run():
 
 def loop(started, run_for, st):
     pool, pending, rows, last = st["pool"], st["pending"], st["rows"], st["last"]
+    first = {}
     while True:
         t0 = time.time()
         cur = int(t0 // WIN) * WIN
@@ -203,10 +204,14 @@ def loop(started, run_for, st):
             st["ok"] += 1
             if (a, s) not in pending and (a, s) not in st["done"]:
                 pending.append((a, s))
-            if not st["announced"]:
-                st["announced"] = True
-                telegram(f"🤖 Regjistruesi i çmimeve filloi për {', '.join(x.upper() for x in ASSETS)} (vetëm lexim, pa tregtim). "
-                         f"Shembull {a.upper()}: Up bid/ask {up[0]}/{up[2]}, Down bid/ask {dn[0]}/{dn[2]}.")
+            if not st["announced"] and s == cur:
+                first[a] = (up, dn)
+        if not st["announced"] and first:
+            st["announced"] = True
+            f = lambda x: "–" if x is None else f"{x:g}"
+            lines = [f"{a.upper()}: Up {f(u[0])}/{f(u[2])} | Down {f(d[0])}/{f(d[2])}" for a, (u, d) in first.items()]
+            telegram("🤖 Regjistruesi i çmimeve filloi (vetëm lexim, pa tregtim). Çmimet tani (bid/ask):\n" + "\n".join(lines)
+                     + "\n(Pak para mbylljes së dritares njëra anë del afër 0.999 dhe tjetra pa ofertë: normale.)")
         if not st["ok"] and not st["warned"] and time.time() - started > 240:
             st["warned"] = True
             telegram("⚠️ Regjistruesi i çmimeve: pas 4 minutash nuk u lexua asnjë libër (shiko Actions → Book logger).")
