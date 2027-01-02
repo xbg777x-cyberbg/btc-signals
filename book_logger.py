@@ -102,13 +102,14 @@ def spots():
     return out
 
 
-def fetch_one(pool, asset, start, now):
+def fetch_one(pool, asset, start, now):          # pool = baseni i librave (i ndare nga ai i detyrave: ndryshe bllokim)
     slug = f"{asset}-{SUFFIX}-{start}"
     m = market(slug)
     if not m:
         return None
     try:
-        up, dn = pool.submit(get_book, m[0]).result(), pool.submit(get_book, m[1]).result()
+        fu, fd = pool.submit(get_book, m[0]), pool.submit(get_book, m[1])
+        up, dn = fu.result(timeout=20), fd.result(timeout=20)
     except Exception as e:
         print(f"[book] {slug}: {type(e).__name__}")
         return None
@@ -169,7 +170,7 @@ def flush(rows):
 
 def run():
     started, run_for = time.time(), float(os.environ.get("RUN_MINUTES", "0")) * 60
-    st = dict(pool=ThreadPoolExecutor(12), pending=[], done=set(), rows=[], last={}, ok=0, warned=False,
+    st = dict(pool=ThreadPoolExecutor(16), outer=ThreadPoolExecutor(16), pending=[], done=set(), rows=[], last={}, ok=0, warned=False,
               announced=bool(glob.glob(os.path.join(LOGDIR, "book_log_*.csv"))), last_sync=time.time())
     try:
         loop(started, run_for, st)
@@ -179,17 +180,17 @@ def run():
 
 
 def loop(started, run_for, st):
-    pool, pending, rows, last = st["pool"], st["pending"], st["rows"], st["last"]
+    pool, outer, pending, rows, last = st["pool"], st["outer"], st["pending"], st["rows"], st["last"]
     first = {}
     while True:
         t0 = time.time()
         cur = int(t0 // WIN) * WIN
         starts = [cur] + ([cur + WIN] if t0 - cur > WIN - 45 else [])
         sp = spots()
-        jobs = [(a, s, pool.submit(fetch_one, pool, a, s, t0)) for a in ASSETS for s in starts]
+        jobs = [(a, s, outer.submit(fetch_one, pool, a, s, t0)) for a in ASSETS for s in starts]
         for a, s, j in jobs:
             try:
-                r = j.result()
+                r = j.result(timeout=45)
             except Exception as e:
                 print(f"[job] {a}: {type(e).__name__}"); continue
             if not r:
